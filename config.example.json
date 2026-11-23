@@ -1,0 +1,59 @@
+{
+  "import": {
+    "scale": 0.08,
+    "fix_bone_order": true,
+    "remove_doubles": false,
+    "import_adduv2_as_vertex_colors": true,
+    "use_mipmap": true,
+    "sph_blend_factor": 1.0,
+    "spa_blend_factor": 1.0
+  },
+  "vrm": {
+    "meta": {
+      "name": "Replace with model name",
+      "version": "1.0",
+      "authors": ["Replace with original author"],
+      "licenseUrl": "https://vrm.dev/licenses/1.0/",
+      "avatarPermission": "onlyAuthor",
+      "creditNotation": "required",
+      "commercialUsage": "personalNonProfit",
+      "allowExcessivelyViolentUsage": false,
+      "allowExcessivelySexualUsage": false,
+      "allowPoliticalOrReligiousUsage": false,
+      "allowAntisocialOrHateUsage": false,
+      "allowRedistribution": false,
+      "modification": "prohibited"
+    },
+    "human_bones": {
+      "hips": "\u4e0b\u534a\u8eab",
+      "spine": "\u4e0a\u534a\u8eab",
+      "head": "\u982d",
+      "leftUpperArm": "\u5de6\u8155",
+      "leftLowerArm": "\u5de6\u3072\u3058",
+      "leftHand": "\u5de6\u624b\u9996",
+      "rightUpperArm": "\u53f3\u8155",
+      "rightLowerArm": "\u53f3\u3072\u3058",
+      "rightHand": "\u53f3\u624b\u9996",
+      "leftUpperLeg": "\u5de6\u8db3",
+      "leftLowerLeg": "\u5de6\u3072\u3056",
+      "leftFoot": "\u5de6\u8db3\u9996",
+      "rightUpperLeg": "\u53f3\u8db3",
+      "rightLowerLeg": "\u53f3\u3072\u3056",
+      "rightFoot": "\u53f3\u8db3\u9996"
+    },
+    "mtoon": {
+      "enabled": true,
+      "shading_toony_factor": 0.9,
+      "outline_width_mode": "none"
+    },
+    "expressions": {
+      "preset": {},
+      "custom": {}
+    },
+    "spring_bone": {
+      "springs": [],
+      "colliders": [],
+      "collider_groups": []
+    }
+  }
+}

@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.blend
+*.glb
+*.vrm
+*.report.json
+*.inventory.json
+build/
+dist/
+.venv/
+venv/
