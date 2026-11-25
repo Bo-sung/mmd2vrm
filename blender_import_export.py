@@ -9,6 +9,7 @@ import traceback
 
 import bpy
 import addon_utils
+import bmesh
 
 
 def script_arguments():
@@ -129,6 +130,19 @@ def clear_startup_scene():
 
 
 def export_glb(output, config):
+    if config.get("rig", {}).get("recalculate_normals", False):
+        for obj in bpy.context.scene.objects:
+            if obj.type != "MESH":
+                continue
+            mesh = obj.data
+            bm = bmesh.new()
+            try:
+                bm.from_mesh(mesh)
+                bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+                bm.to_mesh(mesh)
+                mesh.update()
+            finally:
+                bm.free()
     expressions = config.get("vrm", {}).get("expressions", {})
     keep_morphs = {
         bind.get("morph")
