@@ -393,7 +393,7 @@ def apply_unlit(gltf, enabled):
     return bool(gltf.get("materials"))
 
 
-def normalize_alpha_modes(gltf, chunks):
+def normalize_alpha_modes(gltf, chunks, config):
     """Remove accidental BLEND modes and retain transparency only where texture alpha needs it."""
     try:
         from PIL import Image
@@ -431,12 +431,16 @@ def normalize_alpha_modes(gltf, chunks):
                 alpha_cache[image_index] = mode
         return alpha_cache[image_index]
 
+    overrides = config.get("material_alpha_overrides", {})
     for material in gltf.get("materials", []):
         texture = material.get("pbrMetallicRoughness", {}).get("baseColorTexture")
-        mode = alpha_mode(texture) if texture else "OPAQUE"
+        override = overrides.get(material.get("name"))
+        mode = override.get("mode") if isinstance(override, dict) else override
+        mode = mode or (alpha_mode(texture) if texture else "OPAQUE")
         material["alphaMode"] = mode
         if mode == "MASK":
-            material["alphaCutoff"] = 0.5
+            cutoff = override.get("cutoff", 0.5) if isinstance(override, dict) else 0.5
+            material["alphaCutoff"] = finite_number(cutoff, f"material {material.get('name')}.alphaCutoff", 0)
         else:
             material.pop("alphaCutoff", None)
 
@@ -480,7 +484,7 @@ def inject_vrm(input_path: Path, output_path: Path, config: dict) -> dict:
     if not isinstance(gltf.get("asset"), dict) or gltf["asset"].get("version") != "2.0":
         raise ValueError("Input GLB is missing asset.version 2.0")
     set_skin_roots(gltf)
-    normalize_alpha_modes(gltf, chunks)
+    normalize_alpha_modes(gltf, chunks, config)
     meta = validate_meta(vrm_config.get("meta"))
     humanoid = build_humanoid(gltf, vrm_config.get("human_bones", {}))
     vrm_extension = {
