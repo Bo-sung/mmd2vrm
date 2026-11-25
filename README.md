@@ -26,6 +26,18 @@ VRM 1.0 extensions while preserving the GLB binary payload.
 python .\mmd2vrm.py convert .\model.pmx .\model.vrm --config .\config.json
 ```
 
+Launch the desktop editor to inspect a model, edit material alpha modes and VRM
+Humanoid bone assignments, save the model config, and convert it:
+
+```powershell
+python .\mmd2vrm_gui.py
+```
+
+In the editor, select the PMX/PMD and a model config, then choose **재질·본
+불러오기**. Double-click a material to cycle through automatic, OPAQUE, MASK,
+and BLEND modes. Double-click a Humanoid bone name to reassign it. Save the
+config before converting.
+
 To list exact imported bone and morph names before editing the map:
 
 ```powershell
