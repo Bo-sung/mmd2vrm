@@ -18,3 +18,5 @@ UnityTool/Build/
 UnityTool/MemoryCaptures/
 UnityTool-*.log
 *.egg-info/
+# Per-model configs describe third-party models; keep them local.
+models/

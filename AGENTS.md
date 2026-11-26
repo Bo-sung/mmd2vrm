@@ -8,7 +8,9 @@ Rules that matter most:
 
 - No model-specific code. Decide from skin weights, bone hierarchy, PMX links,
   geometry, or texture alpha. A name can suggest a candidate, but data must
-  confirm it. Put model-specific choices in `models/<name>.config.json`.
+  confirm it. Put model-specific choices in that model's `Model.config.json`,
+  kept beside the model and never committed. The repository contains no
+  third-party models or per-model configs.
 - Never invent `vrm.meta` authors or licence terms. Ask the user, or copy them
   from the model's readme.
 - Check a converter change with `mmd2vrm batch <assets> --output <dir>`, run before

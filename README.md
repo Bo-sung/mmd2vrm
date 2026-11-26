@@ -23,6 +23,7 @@ JSON config, never in the code.
 - [For LLM agents](#for-llm-agents)
 - [Troubleshooting](#troubleshooting)
 - [Licensing of source models](#licensing-of-source-models)
+- [License](#license)
 
 ## Quick start
 
@@ -138,8 +139,11 @@ Use `batch` as the regression test for converter changes (see
 
 ## Config reference
 
-A config is JSON. `config.example.json` and `models/*.config.json` are examples.
-Every key except `vrm.meta` and `vrm.human_bones` is optional.
+A config is JSON; `config.example.json` is a starting point. Keep per-model
+configs beside their model as `Model.config.json`, which is where the app looks
+for them. They describe third-party models, so the repository does not contain
+any (`models/` is git-ignored for local use). Every key except `vrm.meta` and
+`vrm.human_bones` is optional.
 
 ```jsonc
 {
@@ -399,7 +403,6 @@ own no UI state; you can call them from worker threads.
 | `mmd2vrm_batch.py` | `run_batch`, `check_vrm` |
 | `UnityTool/Assets/Runtime/ConverterApp.cs` | Desktop app (IMGUI). `BoneInfo` does mapping checks, `warningTitles` holds Korean warning text, `BuildTestPoses` defines the pose tests |
 | `UnityTool/Assets/Editor/BuildConverter.cs` | Build script and the list of bundled Python files |
-| `models/*.config.json` | Reviewed per-model configs |
 | `docs/conversion-notes.md` | Why each heuristic works the way it does |
 
 Where to make common changes:
@@ -492,3 +495,24 @@ MMD models come with their own terms, usually in a readme. Many forbid
 redistribution or commercial use, and some allow use only in MMD. The converter
 copies whatever you put in `vrm.meta` and does not check permissions. Read the
 source terms before you convert, and before you share any result.
+
+## License
+
+MMD2VRM is released under the [Apache License 2.0](LICENSE); see also
+[NOTICE](NOTICE). You may use, modify, and redistribute it, including
+commercially, as long as you keep the licence and notice files and mark the
+files you changed. It comes **without any warranty**, and the authors accept
+**no liability** for any damage from its use (licence sections 7 and 8).
+
+Third-party software it works with keeps its own licence:
+
+| Software | Licence | How MMD2VRM uses it |
+|---|---|---|
+| Blender | GPL-3.0-or-later | Runs the Blender-stage scripts; not included |
+| MMD Tools | GPL-3.0-or-later | Imported at run time inside Blender; not included |
+| UniVRM / UniGLTF | MIT | Fetched by Unity Package Manager for the desktop app; not included in this repository |
+| Pillow | MIT-CMU (HPND) | Python dependency |
+
+Apache-2.0 is compatible with GPLv3, so the Blender-stage scripts can run with
+GPL software. Anyone who distributes a bundle that includes Blender or MMD Tools
+must also follow the GPL for those parts.
