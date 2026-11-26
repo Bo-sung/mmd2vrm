@@ -1,148 +1,494 @@
 # MMD2VRM
 
-PMX/PMD to VRM 1.0 conversion backend with a CLI and a Windows desktop app.
-The app is built with Unity and uses UniVRM for model and skeleton previews.
+Converts MikuMikuDance models (PMX/PMD) to VRM 1.0 avatars. It works as a CLI,
+a Python library, and a Windows desktop app (Unity + UniVRM) for reviewing and
+fixing a conversion.
+
+The converter is meant to work on any MMD model without per-model code. Rig,
+morph, physics, and material decisions come from the model's own data: skin
+weights, PMX bone links, morph geometry, and texture alpha. Bone or material
+names decide nothing on their own. Model-specific choices go in a per-model
+JSON config, never in the code.
+
+- [Quick start](#quick-start)
+- [Requirements](#requirements)
+- [CLI reference](#cli-reference)
+- [Config reference](#config-reference)
+- [Report reference](#report-reference)
+- [What the converter does](#what-the-converter-does)
+- [Windows desktop app](#windows-desktop-app)
+- [Python API](#python-api)
+- [Code map and extension guide](#code-map-and-extension-guide)
+- [Testing changes](#testing-changes)
+- [For LLM agents](#for-llm-agents)
+- [Troubleshooting](#troubleshooting)
+- [Licensing of source models](#licensing-of-source-models)
+
+## Quick start
+
+```powershell
+python -m pip install -e .            # installs the mmd2vrm command and Pillow
+
+# 1. Inspect the model and write a config draft beside it
+mmd2vrm inspect .\Model.pmx --output .\Model.inventory.json --draft-output .\Model.config.json
+
+# 2. Edit Model.config.json: fill vrm.meta.authors and check vrm.meta's licence fields
+
+# 3. Convert
+mmd2vrm convert .\Model.pmx .\Model.vrm --config .\Model.config.json
+
+# 4. Read the WARNING lines and Model.report.json ("warnings")
+```
+
+The draft maps the humanoid bones automatically. Conversion refuses to run
+until `vrm.meta.authors` holds at least one name. The converter cannot know
+who made a model, so it never fills this in.
 
 ## Requirements
 
-- Python 3.10+ with Pillow (`python -m pip install Pillow`, or `pip install -e .`)
-- Blender 5.2 (default: `C:\Program Files\Blender Foundation\Blender 5.2\blender.exe`)
-- MMD Tools installed for that Blender user
+| Component | Version | Notes |
+|---|---|---|
+| Python | 3.10+ | With **Pillow** (`pip install Pillow`, or `pip install -e .`). Without Pillow the conversion still finishes, but material alpha is not checked and the report says `alpha_skipped`. |
+| Blender | 5.2 | Default path `C:\Program Files\Blender Foundation\Blender 5.2\blender.exe`; override with `--blender`. Runs headless (`--background --factory-startup`). |
+| MMD Tools | Blender extension | Installed for the same Blender user (`%APPDATA%\Blender Foundation\Blender\5.2\extensions\...\mmd_tools`), or point `--mmd-tools-path` at the addon folder. |
+| Unity | 6000.6.8f1 | Only for rebuilding the desktop app. UniVRM 0.131.4 is resolved by Package Manager. |
 
-The VRM packaging stage uses the Python standard library plus Pillow, which it
-needs to read texture alpha. Without Pillow the conversion still finishes, but
-material alpha modes are not checked and the report carries an `alpha_skipped`
-warning. No LLM or network connection is needed to convert a model.
+No network connection or LLM is needed to convert a model.
 
-## Install and use
+## CLI reference
 
-From this repository:
+`python mmd2vrm.py <command> ...` and the installed `mmd2vrm` command are the same.
+All commands accept these options:
 
-```powershell
-python -m pip install -e .
-mmd2vrm --version
-mmd2vrm inspect .\model.pmx --output .\model.inventory.json
-mmd2vrm convert .\model.pmx .\model.vrm --config .\model.config.json
-```
+| Option | Meaning |
+|---|---|
+| `--blender PATH` | Blender executable |
+| `--mmd-tools-path DIR` | Unpacked MMD Tools addon folder (the folder with `__init__.py`) |
+| `--json` | Print the result object as JSON to stdout |
 
-Without installing the command, run `python .\mmd2vrm.py` in place. Create a
-model config by copying `config.example.json` or one of the examples in
-`models/`. Set accurate VRM metadata and humanoid bone names for the source
-model. The converter does not infer artist permissions or invent missing bones.
+Progress, warnings, and Blender output go to stderr; `--json` output goes to
+stdout. Exit codes: **0** success, **2** error (the message starts with
+`[mmd2vrm] ERROR:`).
 
-Use `--blender` to select a different Blender executable, or
-`--mmd-tools-path` to point at an unpacked addon folder (the folder containing
-`__init__.py`). `--json` emits a machine-readable result object to stdout; stage
-messages go to stderr. Successful conversion writes `<name>.report.json` beside
-the VRM. CLI errors return exit code 2; success returns 0.
+### `inspect` — list bones, morphs, and materials
 
 ```powershell
-mmd2vrm convert .\model.pmx .\model.vrm --config .\model.config.json `
-  --blender "D:\Apps\Blender\blender.exe" --json
+mmd2vrm inspect MODEL.pmx --output MODEL.inventory.json [--draft-output MODEL.config.json]
 ```
+
+Imports the model in Blender and writes an inventory JSON:
+
+- `armatures[].bone_details[]`: `name`, `parent`, and `weight` (the summed skin weight; 0 means the bone deforms nothing)
+- `morphs[]`: shape key names
+- `materials[]`: names and MMD material settings
+
+`--draft-output` also writes a config draft. It refuses to overwrite an
+existing file. Names in the inventory are the exact Blender/MMD Tools names;
+use them as they are in the config.
+
+### `draft` — config draft from an inventory (no Blender)
+
+```powershell
+mmd2vrm draft MODEL.inventory.json --output MODEL.config.json [--source MODEL.pmx]
+```
+
+Runs the same automatic mapping as `inspect --draft-output`, reading an inventory
+that already exists. **This command overwrites `--output`.** The desktop app uses
+it for **자동 매핑으로 다시 채우기**.
+
+### `convert` — build the VRM
+
+```powershell
+mmd2vrm convert MODEL.pmx OUT.vrm --config MODEL.config.json
+```
+
+Writes `OUT.vrm` and `OUT.report.json`, and prints one
+`[mmd2vrm] WARNING [code] ...` line per report warning.
+
+### `batch` — convert a whole folder and check every result
+
+```powershell
+mmd2vrm batch ROOT_FOLDER --output OUT_FOLDER [--jobs 3]
+```
+
+For every PMX/PMD under `ROOT_FOLDER`, `batch` runs inspect, then the automatic
+draft, then convert. It applies **no per-model tuning**; the only change to each
+draft is a placeholder author. Then it measures each VRM. A model whose draft
+cannot map the required bones (a weapon or prop, for example) is reported as
+`skipped`.
+
+`OUT_FOLDER/<model path with __ separators>/` holds `inventory.json`,
+`config.json`, `model.vrm`, `model.report.json`, and `blender.log`.
+`OUT_FOLDER/summary.json` and `summary.md` hold one row per model:
+
+| Column | Meaning |
+|---|---|
+| `status` | `ok`, `skipped`, or `failed` (with error) |
+| `head_height_m` | Head height above the feet; a large scale error shows here |
+| `arm_drop_deg` | Upper-arm angle below horizontal from the nodes; should be 0 (T-pose) |
+| `skinned_hand_drop_deg` | The same angle measured on a skinned hand vertex, i.e. the mesh as it renders; should be within about ±2° |
+| `humanoid_bones` | Mapped humanoid bones |
+| `missing_essential_presets` | Missing lip-sync or blink presets |
+| `springs`, `short_springs`, `springs_without_colliders` | Physics summary |
+| `blend_materials` | Materials left in BLEND mode |
+| `warnings` | Report warning codes |
+
+Use `batch` as the regression test for converter changes (see
+[Testing changes](#testing-changes)).
+
+## Config reference
+
+A config is JSON. `config.example.json` and `models/*.config.json` are examples.
+Every key except `vrm.meta` and `vrm.human_bones` is optional.
+
+```jsonc
+{
+  "import": { "scale": 0.08 },                  // passed to MMD Tools' import operator
+  "rig": { "hierarchy_fixes": [ { "child": "上半身", "parent": "下半身" } ] },
+  "vrm": {
+    "meta": { "name": "...", "authors": ["..."], "licenseUrl": "..." },
+    "human_bones": { "hips": "下半身", "spine": "上半身", "...": "..." },
+    "unlit_materials": true
+  },
+  "material_alpha_overrides": { "Face": "OPAQUE", "Lashes": { "mode": "MASK", "cutoff": 0.4 } }
+}
+```
+
+### `import`
+
+These keys go to `bpy.ops.mmd_tools.import_model`. Keys the installed MMD Tools
+does not know are dropped quietly. Common keys:
+
+| Key | Draft value | Notes |
+|---|---|---|
+| `scale` | `0.08` | One MMD unit is about 8 cm; models come out 1.2–1.6 m tall |
+| `fix_bone_order` | `true` | |
+| `import_adduv2_as_vertex_colors` | `false` | |
+
+### `rig.hierarchy_fixes`
+
+`[{ "child": BONE, "parent": BONE }]` reparents bones before export and keeps
+their rest positions. MMD rigs usually keep `上半身` (upper body) and `下半身`
+(lower body) as siblings. VRM needs `hips` to be an ancestor of `spine`, so the
+draft adds `上半身 → 下半身` when both bones share a parent.
+
+### `vrm.meta`
+
+These are the VRM 1.0 meta fields. `name`, `authors` (a non-empty list of
+non-empty strings), and `licenseUrl` are required. Allowed values:
+
+| Field | Values |
+|---|---|
+| `avatarPermission` | `onlyAuthor`, `onlySeparatelyLicensedPerson`, `everyone` |
+| `commercialUsage` | `personalNonProfit`, `personalProfit`, `corporation` |
+| `creditNotation` | `required`, `unnecessary` |
+| `modification` | `prohibited`, `allowModification`, `allowModificationRedistribution` |
+
+The other allowed fields are `version`, `copyrightInformation`,
+`contactInformation`, `references`, `thirdPartyLicenses`, `thumbnailImage`,
+`allowExcessivelyViolentUsage`, `allowExcessivelySexualUsage`,
+`allowPoliticalOrReligiousUsage`, `allowAntisocialOrHateUsage`,
+`allowRedistribution`, `otherLicenseUrl`, `extensions`, and `extras`.
+Unknown fields are rejected. Copy the terms from the source model's readme.
+The converter does not infer permissions.
+
+### `vrm.human_bones`
+
+This maps VRM 1.0 humanoid bone names (`hips`, `leftUpperArm`,
+`leftThumbMetacarpal`, ...) to exported bone names. Required bones: `hips`,
+`spine`, `head`, and upper arm, lower arm, hand, upper leg, lower leg, and foot
+on both sides. Parent-to-child order is validated, including the torso and
+finger chains.
+
+Thumbs in VRM 1.0 are `Metacarpal → Proximal → Distal`. MMD's `親指０/１/２`
+map in that order. A rig without `親指０` starts its thumb at `Proximal`.
+
+> **MMD leg pitfall.** Many rigs have an unweighted IK leg chain (`足/ひざ/足首`)
+> next to a weighted `D` chain (`足D/ひざD/足首D`). The `D` bones are siblings
+> of the IK bones, not their children. Mapping the IK bones gives legs that
+> rotate without moving the mesh. The draft picks the chain with the most skin
+> weight. The report's `humanoid_no_deform` warning and the app's mapping tab
+> catch this mistake.
+
+### Other `vrm` keys
+
+| Key | Default | Effect |
+|---|---|---|
+| `unlit_materials` | `false` (draft: `true`) | Adds `KHR_materials_unlit` to every material |
+| `mtoon` | off | `{ "enabled": true, "shading_toony_factor": 0.9, "outline_width_mode": "none", "outline_width_factor": 0 }` adds baseline MToon. Ignored when `unlit_materials` is on |
+| `normalize_t_pose` | `true` | Rotates arms, hands, fingers, and feet into the VRM T-pose and grounds the soles at Y = 0 |
+| `preserve_all_morphs` | `true` | Keeps every morph as a VRM expression and maps presets automatically. `false` keeps only `vrm.expressions` |
+| `bake_bone_morphs` | `true` | Bakes PMX bone morphs into shape keys |
+| `auto_spring_bones` | `true` | Builds springs and colliders from PMX rigid bodies (ignored if `spring_bone.springs` is given) |
+| `expressions` | `{}` | Explicit expressions; these take priority over automatic ones |
+| `spring_bone` | `{}` | Explicit springs; these replace the automatic ones |
+
+`vrm.expressions` format. `node` is the mesh node name and `morph` is the shape
+key name, both taken from the inventory:
+
+```json
+{ "preset": { "happy": [ { "node": "Model_mesh", "morph": "笑い", "weight": 1.0 } ] },
+  "custom": { "wink smile": [ { "node": "Model_mesh", "morph": "ウィンク", "weight": 1.0 } ] } }
+```
+
+Preset names: `happy angry sad relaxed surprised aa ih ou ee oh blink blinkLeft
+blinkRight lookUp lookDown lookLeft lookRight neutral`.
+
+`vrm.spring_bone` format. Joint names must form a parent-to-descendant path, and
+`joint_settings` may be shorter than `joints`:
+
+```json
+{ "colliders": [ { "name": "body", "node": "下半身", "shape": { "sphere": { "offset": [0, 0, 0], "radius": 0.12 } } } ],
+  "collider_groups": [ { "name": "body_collision", "colliders": ["body"] } ],
+  "springs": [ { "name": "hair_left", "joints": ["左髪1", "左髪2", "左髪3"], "collider_groups": ["body_collision"],
+                 "joint_settings": [ { "stiffness": 1.0, "dragForce": 0.4, "gravityPower": 0.0,
+                                       "gravityDir": [0, -1, 0], "hitRadius": 0.02 } ] } ] }
+```
+
+### `material_alpha_overrides`
+
+`{ MATERIAL_NAME: "OPAQUE" | "MASK" | "BLEND" | { "mode": "MASK", "cutoff": 0.5 } }`.
+An override always wins over the automatic choice. Use it for artistic choices,
+such as forcing a soft blush overlay to OPAQUE to avoid sorting artefacts. The
+automatic choice already handles shared atlases (see below).
+
+### `draft_review`
+
+Drafts carry `draft_review` with `missing_required_bones` and notes. It is
+informational. While it is present, the backend checks the required bones
+before it starts Blender, so a gap fails fast; they are required later in any
+case. You can delete the section once the config has been reviewed.
+
+## Report reference
+
+`OUT.report.json` keys:
+
+| Key | Meaning |
+|---|---|
+| `warnings` | `[{ code, message, items }]`, the things to act on (table below) |
+| `humanoid_bones` | Mapped VRM bones |
+| `humanoid_bones_without_deformation` | Mapped bones whose segment moves no vertex |
+| `t_pose_adjustments_deg` | Degrees each bone was rotated to reach the T-pose |
+| `ground_shift_m` | Vertical shift applied so the soles touch Y = 0 |
+| `look_at`, `first_person_annotations` | Eye control and first-person setup |
+| `preset_expressions`, `missing_essential_presets` | Mapped presets; missing lip-sync or blink presets |
+| `expression_count`, `custom_expression_count`, `morph_target_count` | Morph counts |
+| `material_morph_expressions`, `uv_morph_expressions` | Expressions built from material and UV morphs |
+| `source_morph_types`, `converted_source_morph_types`, `unsupported_source_morph_types` | PMX morph types (0 group, 1 vertex, 2 bone, 3 UV, 8 material, ...), what was converted, and what was left out |
+| `partial_or_unsupported_group_morphs` | Group morphs that could be represented only in part |
+| `spring_count`, `spring_collider_count`, `source_physics` | Physics, including `skipped_non_deforming_physics_bones` and `stiffness_range` |
+| `missing_source_textures` | Texture files the PMX names but the folder lacks, with the materials that use them |
+| `material_alpha` | Per material: `mode`, `source` (`override`, `uv_area`, `whole_texture`, `material_morph`, `no_texture`), and `opaque`/`clear` pixel shares |
+
+### Warning codes and what to do
+
+| Code | Meaning | Action |
+|---|---|---|
+| `alpha_skipped` | Pillow is missing | `python -m pip install Pillow`, then convert again |
+| `humanoid_no_deform` | A mapped bone moves no vertices | Remap it to the weighted bone, usually the `D` bone for MMD legs. Check `bone_details[].weight` in the inventory |
+| `missing_textures` | The source folder lacks a referenced texture | Not a converter problem. Supply the file or accept the untextured material |
+| `unsupported_morphs` | Some morphs could not be converted | Usually UV morphs that move only part of a material. They are left out |
+| `partial_morphs` | Morphs converted in part | Group morphs with unconvertible parts, or material morphs with specular/edge/texture offsets VRM cannot express |
+| `material_morph_unresolved` | A material morph names a material missing from the export | Check for material name collisions |
+| `missing_presets` | No morph matched a lip-sync or blink preset | Add the binding in `vrm.expressions.preset` using a morph name from the inventory |
+
+## What the converter does
+
+The conversion has three stages:
+
+1. **Blender stage** (`blender_import_export.py`, run by Blender)
+   1. Import the model through MMD Tools.
+   2. Apply `rig.hierarchy_fixes`.
+   3. Bake bone morphs into shape keys.
+   4. Convert MMD materials to Principled BSDF.
+   5. Export an intermediate GLB.
+   6. Read the PMX again (`blender_preserve.py`) to extract rigid bodies, joints, group/material/UV morphs, morph sides, and missing textures into `intermediate.mmd-data.json`.
+2. **VRM stage** (`vrm_injector.py`, plain Python): rewrite the GLB's JSON chunk and keep the binary chunk byte for byte.
+3. **Report**: write `OUT.report.json` beside the VRM.
+
+What the VRM stage decides, and from what data:
+
+| Area | Behaviour | Based on |
+|---|---|---|
+| T-pose | MMD models are authored in an A-pose. VRM 1.0 requires the rest pose to *look* like a T-pose: arms and fingers along ±X, thumbs at 45° toward +Z, toes toward +Z, soles at Y = 0. Only node rotations change; inverse bind matrices stay, so the skinned mesh follows. | Bone positions |
+| Torso mapping (draft) | chest and upperChest come from the bones between spine and neck, because rigs number these bones differently (`上半身2`, `上半身3→2`, `上半身2→1`). | Bone hierarchy |
+| Limb, finger, eye, and toe mapping (draft) | Among the name candidates, the chain with the most skin weight wins. Bones that deform nothing are not mapped. | Skin weights |
+| Winks | `blinkLeft`/`blinkRight` take the wink morph whose displacement lies on that side. Some authors name winks the other way round, so the name is not used. | Morph geometry |
+| Presets | Common MMD/English/Chinese names (`あ い う え お まばたき 笑い 怒り 困る びっくり ...`), plus `X左`+`X右` pairs combined when only split versions exist. | Morph names (aliases) |
+| Bone morphs | Each one is posed, the deformed mesh is evaluated, and the difference is stored as a shape key. | Armature evaluation |
+| Material morphs | Diffuse/alpha offsets become `materialColorBinds`. A morph that fades an OPAQUE material switches it to MASK or BLEND. | PMX morph data |
+| UV morphs | Converted to `textureTransformBinds` only when they shift every vertex of a material by the same amount. | PMX morph data |
+| Springs | Dynamic rigid bodies become chains. At a branch the chain follows the PMX tail link. Bones with no skin weight below them are skipped. Stiffness comes from the joint's rotation limits, gravity from body damping. Colliders come from bone-following bodies allowed by both collision masks. | PMX physics |
+| Alpha mode | Per material, from the texels inside its UV triangles: ≥99% opaque (or no clear pixels) → OPAQUE; ≤3% soft pixels → MASK; otherwise BLEND. | Texture alpha |
+| lookAt / firstPerson | Bone lookAt when both eyes are mapped; `auto` first-person annotations for skinned meshes. | Mapping |
+
+Known limits: MMD IK, append (付与) transforms, SDEF, sphere and toon textures,
+partial-material UV morphs, and flip/impulse morphs are not converted. Spring
+behaviour is an approximation of MMD's rigid-body simulation.
+
+## Windows desktop app
+
+`UnityTool/Build/Windows/MMD2VRM.exe` (keep the whole `Windows` folder together).
+The app bundles the CLI scripts in `MMD2VRM_Data/StreamingAssets/CLI` and runs
+them with the configured Python and Blender. Rebuild it after changing any
+Python file (see below).
+
+| Tab | Purpose |
+|---|---|
+| **변환** (Convert) | Pick the PMX and config. **모델 조사** runs inspect and creates a draft if none exists. Enter authors, then **VRM 변환**. **설정 저장** saves the in-memory config |
+| **본 매핑** (Bone mapping) | One field per humanoid bone, checked against the inventory. A bone that moves no vertices gets a yellow note (with a hint such as its weighted `D` twin), and a bone missing from the inventory gets a red one. The top line counts the mappings to check. The bone search shows weight and parent and dims unweighted bones. **자동 매핑으로 다시 채우기** replaces only `human_bones` and the draft's hierarchy fixes |
+| **재질** (Materials) | Alpha override per material. After a conversion each material shows what "자동" (automatic) chose and why |
+| **설정 JSON** | Raw config editor (**편집 내용 적용** to apply) |
+| **결과** (Results) | Paths of the inventory, config, VRM, and report; a report summary; and the warnings with suggested fixes |
+
+The preview on the right loads the VRM with UniVRM. Drag to orbit and scroll to
+zoom. **자세 테스트** (pose test) applies humanoid muscle poses (knees, arms
+down, elbows, fingers, head, spine) with a strength slider. Mesh that does not
+follow a pose points to a wrong bone mapping. You can also preview expressions
+and sway the model to check springs.
+
+The inventory is saved beside the source as `Model.inventory.json`, and the
+report beside the VRM. The last paths are restored on start.
+`mmd2vrm_gui.py` is an older Tk editor; the Unity app replaces it.
+
+**Rebuild:** open `UnityTool/` in Unity 6000.6.8f1 and choose **MMD2VRM → Build
+Windows App**, or run:
+
+```powershell
+& "C:\Program Files\Unity\Hub\Editor\6000.6.8f1\Editor\Unity.exe" -batchmode -quit `
+  -projectPath .\UnityTool -executeMethod BuildConverter.Windows -logFile build.log
+```
+
+`BuildConverter.cs` copies the Python files listed in its `foreach` into the
+build. Add new modules to that list.
 
 ## Python API
-
-The public backend accepts paths or an already loaded config dictionary and
-supports an optional progress callback. GUI code can call the same operations
-directly without parsing terminal output:
 
 ```python
 from pathlib import Path
 from mmd2vrm_backend import ConversionOptions, convert, inspect_model
+from config_draft import build_draft
+from mmd2vrm_batch import run_batch, check_vrm
 
-inventory = inspect_model(Path("model.pmx"), Path("model.inventory.json"))
-result = convert(ConversionOptions(
-    input_path=Path("model.pmx"),
-    output_path=Path("model.vrm"),
-    config=Path("model.config.json"),
-), progress=lambda stage, message: print(stage, message))
+inventory = inspect_model(Path("Model.pmx"), Path("Model.inventory.json"))
+config = build_draft(inventory, Path("Model.pmx"))
+config["vrm"]["meta"]["authors"] = ["Original author"]
+result = convert(ConversionOptions(Path("Model.pmx"), Path("Model.vrm"), config,
+                                   log_path=Path("blender.log")),        # optional: keep Blender output out of the console
+                 progress=lambda stage, message: print(stage, message))
+print(result["details"]["warnings"])
+
+summary = run_batch(Path("assets"), Path("assets/_vrm_batch"), jobs=3)
+print(check_vrm(Path("Model.vrm")))
 ```
 
-`convert()` returns output/report paths and the report data. `inspect_model()`
-returns the inventory JSON data and also saves it to the requested output path.
-`ConversionError` contains an actionable error message. The API does not own
-GUI state; the caller can run it on a worker thread and marshal progress events
-to its UI thread.
+`convert()` returns `{output, report, details}`, where `details` is the report
+dict. Errors raise `ConversionError` with an actionable message. The functions
+own no UI state; you can call them from worker threads.
 
-## Windows desktop app
+## Code map and extension guide
 
-Run `UnityTool/Build/Windows/MMD2VRM.exe`. Keep the entire `Windows` build
-folder together when moving the app. The CLI scripts ship with the build.
-Conversion uses the installed Python, Blender, and MMD Tools. Set Python or
-Blender paths in the app if the defaults do not match your installation.
+| File | Contents |
+|---|---|
+| `mmd2vrm.py` | CLI (argparse) |
+| `mmd2vrm_backend.py` | `convert`, `inspect_model`, Blender subprocess, config validation, warning output |
+| `blender_import_export.py` | Runs inside Blender: import, hierarchy fixes, `bake_bone_morphs`, material conversion, GLB export, inventory |
+| `blender_preserve.py` | Runs inside Blender: PMX data for the VRM stage: `approximate_springs` (with `_joint_stiffness`, `_gravity_power`), `morph_sides`, `material_morph_data`, `uv_morph_data`, `missing_textures` |
+| `vrm_injector.py` | VRM stage: `build_humanoid`, `normalize_tpose`, `ground_model`, `build_look_at`, `build_first_person`, expressions (`EXPRESSION_ALIASES`, `add_automatic_expressions`, `material_morph_binds`, `uv_morph_binds`), `build_spring_bone`, alpha (`material_uv_alpha`, `classify_alpha`), `humanoid_bones_without_deformation`, `build_warnings`, `inject_vrm` |
+| `config_draft.py` | `build_draft`: automatic humanoid mapping from an inventory |
+| `mmd2vrm_batch.py` | `run_batch`, `check_vrm` |
+| `UnityTool/Assets/Runtime/ConverterApp.cs` | Desktop app (IMGUI). `BoneInfo` does mapping checks, `warningTitles` holds Korean warning text, `BuildTestPoses` defines the pose tests |
+| `UnityTool/Assets/Editor/BuildConverter.cs` | Build script and the list of bundled Python files |
+| `models/*.config.json` | Reviewed per-model configs |
+| `docs/conversion-notes.md` | Why each heuristic works the way it does |
 
-In **변환**, select a PMX/PMD and load its config JSON. Run **원본의 본 · 모프 · 재질 조사**
-to populate material controls and the source bone search. Use **본 매핑** to enter
-bone names and **재질** to set OPAQUE, MASK, or BLEND. For settings such as rig
-reparenting, edit them in **설정 JSON** and click **편집 내용 적용**. Conversion uses
-the current in-memory config. Click **설정 저장** to persist it separately.
+Where to make common changes:
 
-**본 매핑** checks every mapped bone against the inventory's skin weights and
-flags bones that are missing or move no vertices (for example an MMD IK leg bone
-mapped instead of its weighted D bone). The bone search shows each bone's weight
-and parent; unweighted bones are dimmed. **자동 매핑으로 다시 채우기** replaces only
-`human_bones` and the draft's hierarchy fixes with the automatic draft, keeping
-metadata and material settings. After a conversion, **재질** shows what "자동"
-chose for each material and why.
+| Goal | Where |
+|---|---|
+| New preset name alias | `EXPRESSION_ALIASES` in `vrm_injector.py` |
+| New bone name alias for the draft | `find(...)` calls, `side_names`, and the `fingers` table in `config_draft.py` |
+| Alpha thresholds | `ALPHA_OPAQUE_SHARE`, `ALPHA_MASK_PARTIAL_SHARE`, and `classify_alpha` |
+| Spring feel | `_joint_stiffness`, `_gravity_power`, and the `dragForce`/`hitRadius` lines in `approximate_springs` |
+| New PMX morph kind | Extract it in `blender_preserve.py` (add it to `representable` and `converted`), turn it into binds in `vrm_injector.py`, pass it through `extra=` in `inject_vrm` |
+| New warning | `build_warnings`, then add a Korean title to `warningTitles` in `ConverterApp.cs` and a row to the warning table above |
+| New report field | `inject_vrm`'s `report` dict, plus the report table above |
+| New Python module | Add it to `pyproject.toml` `py-modules` and to the `BuildConverter.cs` file list |
 
-Conversion opens its result automatically. You can also open an existing VRM
-from the preview toolbar. Drag to orbit, scroll to zoom, and use **자세 테스트**
-(knees, arms down, elbows, fingers, head, spine) with its strength slider to see
-whether the mesh follows each mapped joint. **결과** summarizes the report and lists
-its warnings.
+Rules for changes:
 
-The **결과** tab shows the full paths of the latest inventory, converted VRM,
-and conversion report, with shortcuts to open or reveal each file. The inventory
-is saved beside its source PMX/PMD as `Model.inventory.json`. The report is
-saved beside the chosen VRM output as `Model.report.json`.
-The latest results are available when you reopen the app.
+- **No model-specific code.** If a fix only helps one model, it belongs in that model's config. Prefer evidence from skin weights, hierarchy, PMX links, or geometry over name matching. Use names only as candidates, then confirm them with data.
+- **Coordinates.** Model space is glTF: Y up, the model faces +Z, and the character's left is +X. `import.scale` 0.08 turns MMD units into metres.
+- **The VRM stage stays pure JSON.** It must not need Blender, and it must leave the GLB binary chunk untouched; read data through `read_accessor`.
+- Keep the report, warnings, README tables, and the app's `warningTitles` in sync.
 
-To rebuild, open `UnityTool/` with Unity `6000.6.8f1` and Windows Build Support.
-Choose **MMD2VRM → Build Windows App**, or pass
-`-executeMethod BuildConverter.Windows` in Unity batch mode. Package Manager
-resolves UniVRM 0.131.4 from the official repository on first import.
+## Testing changes
 
-## Pipeline
+There are no unit tests yet. The regression test is a batch run over a varied
+set of models, comparing `summary.md` before and after the change:
 
-1. Blender imports PMX/PMD through MMD Tools and exports an intermediate GLB.
-2. The Python backend adds VRM 1.0 extensions and validates the GLB container.
-3. A JSON report is written beside the VRM output.
+```powershell
+mmd2vrm batch "D:\MMD test models" --output "D:\MMD test models\_vrm_batch" --jobs 3
+```
 
-By default the exporter keeps the imported vertex morphs and exposes them as
-custom VRM expressions. It also maps common expression names to VRM presets and
-exports group morphs where their vertex components can be represented. Explicit
-expression bindings take priority. Set `vrm.preserve_all_morphs` to `false` to
-use only the configured expressions.
+Expected for a healthy build: no `failed` rows; `arm_drop_deg` 0 and
+`skinned_hand_drop_deg` within ±2°; head heights of 1.1–1.6 m; no
+`humanoid_no_deform`, `alpha_skipped`, or `missing_presets` warnings. Props show
+as `skipped`. Remaining `missing_textures`, `unsupported_morphs`, and
+`partial_morphs` warnings come from the source data. Explain any new or changed
+warning before you accept a change.
 
-The exporter builds approximate VRM Spring Bone chains and colliders from MMD
-rigid bodies. Explicit `vrm.spring_bone.springs` take priority. Set
-`vrm.auto_spring_bones` to `false` to disable automatic physics conversion.
-The standalone app can preview expression weights and shake the model to check
-Spring Bone motion.
+These checks are structural. Before you call a visual change done, open a few
+results in the desktop app (pose test, expressions, sway) or another VRM viewer.
 
-Physics-only helper bones with no skin weight anywhere below them (for example
-MMD `錘` counterweights) are left out of the springs. At branching bones the
-chain follows the PMX tail connection.
+## For LLM agents
 
-The converter rotates arm, hand, and finger nodes into the VRM T-pose that
-VRM 1.0 requires; MMD models are authored in an A-pose. Inverse bind matrices
-are left unchanged, so the skinned mesh follows the new rest pose. Set
-`vrm.normalize_t_pose` to `false` to keep the source pose.
+This section is for an AI assistant that converts models, explains how to use
+the tool, or extends it.
 
-Wink morphs are assigned to `blinkLeft`/`blinkRight` by measuring which eye
-each morph moves, because rigs disagree about which side `ウィンク` names.
-When both eye bones are mapped, a bone-type `lookAt` is written.
+**To convert a model for a user:**
 
-Material alpha modes are chosen from the texture pixels inside each material's
-UV area, not from the whole atlas, so opaque skin on an atlas shared with
-cut-out lashes stays opaque. `material_alpha_overrides` still wins.
+1. Run `mmd2vrm inspect MODEL.pmx --output MODEL.inventory.json --draft-output MODEL.config.json`. Open the draft. If `draft_review.missing_required_bones` is not empty, the file is probably a prop, or the rig uses unusual names. In that case read `armatures[].bone_details` in the inventory and map the bones by hand.
+2. Ask the user for the original author and the licence terms, or read them from the model's readme, and fill `vrm.meta`. Never invent authors or permissions.
+3. Run `mmd2vrm convert MODEL.pmx MODEL.vrm --config MODEL.config.json --json`. The result's `details.warnings` lists what needs attention.
+4. Resolve each warning with the [warning table](#warning-codes-and-what-to-do). Fix mapping problems in `vrm.human_bones`, using bones whose inventory `weight` is above 0. Re-run `convert` and confirm the warning is gone.
+5. Tell the user plainly which warnings remain, and that you checked the structure only, not how the model looks.
 
-`inspect --draft-output` maps the torso from the actual spine-to-neck bone
-path, and also maps shoulders, fingers, eyes, and toes when they deform the mesh.
+**To answer "how do I ...":** quote the CLI and config sections above.
+Config keys and defaults are listed in full there. Do not guess keys that are
+not listed; unknown `vrm.meta` fields are rejected.
 
-The report lists unsupported MMD morph types and group morphs that could only be
-partly represented or had to be skipped. MMD bone, UV, and material morphs, IK,
-and rigid-body joint behavior require separate conversion work. Bone maps and
-skinning may still need model-specific adjustment. See
-`docs/conversion-notes.md` and the model config examples.
+**To extend the converter:**
+
+1. Read the [code map](#code-map-and-extension-guide) and the rules for changes.
+2. Run `batch` before the change and save `summary.md`.
+3. Make a general fix that relies on model data, not on one model's names.
+4. Run `batch` again and compare the two summaries row by row.
+5. Rebuild the desktop app if you changed Python or C# files.
+
+**Things that break silently:**
+
+- Renaming texture files inside a model folder breaks the model. PMX files reference textures by relative path, while renaming the PMX file or its folder is safe.
+- A Python without Pillow skips alpha checks (`alpha_skipped`).
+- The desktop app runs its *bundled* copy of the scripts, so Python changes do nothing in the app until it is rebuilt.
+- Windows `tar.exe` cannot extract RAR or ZIP entries with Chinese names under a non-Chinese locale. Extract those with Python `zipfile` (decode names as cp932 or gbk), or with Explorer's `Shell.Application` for RAR.
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| `MMD Tools is not installed for this Blender user` | Install the MMD Tools extension in Blender 5.2, or pass `--mmd-tools-path` |
+| `Map these required bones before converting` | The draft could not find a required bone. Map it in `vrm.human_bones` using names from the inventory |
+| `vrm.meta.authors must be a non-empty array` | Fill in the original author |
+| `Humanoid hierarchy is invalid: hips must be an ancestor of spine` | Add `rig.hierarchy_fixes` `{ "child": "上半身", "parent": "下半身" }` (the draft does this when both share a parent) |
+| Legs or arms rotate but the mesh stays | `humanoid_no_deform`: the IK bone is mapped instead of the weighted `D` bone |
+| Faces or hair look see-through or sort badly | Check `material_alpha` in the report and set `material_alpha_overrides` |
+| Winks close the wrong eye | Report it: the side comes from geometry, so this points to a bug in `morph_sides` |
+| App shows old behaviour | Rebuild it; it runs the bundled scripts |
+
+## Licensing of source models
+
+MMD models come with their own terms, usually in a readme. Many forbid
+redistribution or commercial use, and some allow use only in MMD. The converter
+copies whatever you put in `vrm.meta` and does not check permissions. Read the
+source terms before you convert, and before you share any result.
