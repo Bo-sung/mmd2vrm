@@ -1,0 +1,5 @@
+{
+  "name": "Mmd2Vrm.App",
+  "references": ["UniGLTF", "UniGLTF.Utils", "VRM10", "FastSpringBone10"],
+  "autoReferenced": true
+}

@@ -14,13 +14,21 @@ import addon_utils
 def script_arguments():
     args = sys.argv[sys.argv.index("--") + 1:]
     if len(args) < 4:
-        raise RuntimeError("Expected mode, source, output, and JSON config after --")
-    mode, source, output, config_json = args[:4]
+        raise RuntimeError("Expected mode, source, output, and config after --")
+    mode, source, output = args[:3]
+    if args[3] == "--config-file":
+        if len(args) < 5:
+            raise RuntimeError("Missing path after --config-file")
+        config = json.loads(pathlib.Path(args[4]).read_text(encoding="utf-8-sig"))
+        options = args[5:]
+    else:
+        config = json.loads(args[3])
+        options = args[4:]
     addon_path = None
-    if "--mmd-tools-path" in args[4:]:
-        index = args.index("--mmd-tools-path", 4)
-        addon_path = args[index + 1]
-    return mode, source, output, json.loads(config_json), addon_path
+    if "--mmd-tools-path" in options:
+        index = options.index("--mmd-tools-path")
+        addon_path = options[index + 1]
+    return mode, source, output, config, addon_path
 
 
 def enable_mmd_tools(addon_path):
@@ -46,7 +54,8 @@ def enable_mmd_tools(addon_path):
                     sys.path.insert(0, str(candidate.parent))
     modules = [module for module in addon_utils.modules() if module.__name__.split(".")[-1] == "mmd_tools"]
     if modules:
-        addon_utils.enable(modules[0].__name__, default_set=False, persistent=False)
+        addon_name = modules[0].__name__
+        addon_utils.enable(addon_name, default_set=False, persistent=False)
     else:
         try:
             module = importlib.import_module("mmd_tools")
@@ -56,8 +65,10 @@ def enable_mmd_tools(addon_path):
                 "extension in Blender 5.2, or pass --mmd-tools-path to its addon folder."
             ) from exc
         module.register()
+        addon_name = module.__name__
     if not hasattr(bpy.ops, "mmd_tools") or not hasattr(bpy.ops.mmd_tools, "import_model"):
         raise RuntimeError("MMD Tools loaded but its mmd_tools.import_model operator is unavailable")
+    return addon_name
 
 
 def filter_operator_args(operator, requested):
@@ -128,6 +139,81 @@ def clear_startup_scene():
             bpy.data.collections.remove(collection)
 
 
+def bake_bone_morphs(config):
+    """Turn PMX bone morphs into shape keys so VRM expressions can drive them.
+
+    VRM expressions cannot move bones. Each bone morph is posed the way MMD Tools'
+    "View Bone Morph" does, the armature-deformed mesh is evaluated, and the
+    difference from the rest pose is stored as a shape key with the morph's name.
+    """
+    if not config.get("vrm", {}).get("bake_bone_morphs", True):
+        return []
+    import numpy
+    from mathutils import Quaternion
+
+    roots = [obj for obj in bpy.context.scene.objects if getattr(obj, "mmd_type", "") == "ROOT"]
+    if len(roots) != 1:
+        return []
+    root = roots[0]
+    armature = next((obj for obj in root.children_recursive if obj.type == "ARMATURE"), None)
+    morphs = list(root.mmd_root.bone_morphs) if armature else []
+    meshes = [obj for obj in bpy.context.scene.objects if obj.type == "MESH" and obj.find_armature() == armature]
+    if not morphs or not meshes:
+        return []
+    rest = {bone.name: bone.matrix_basis.copy() for bone in armature.pose.bones}
+    # A pinned shape key would show the newest key at full strength and leak into every later bake.
+    pinned = {obj.name: (obj.show_only_shape_key, obj.active_shape_key_index) for obj in meshes}
+    for obj in meshes:
+        obj.show_only_shape_key = False
+
+    def evaluated(obj):
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        source = obj.evaluated_get(depsgraph)
+        mesh = source.to_mesh()
+        try:
+            coordinates = numpy.empty(len(mesh.vertices) * 3, dtype=numpy.float32)
+            mesh.vertices.foreach_get("co", coordinates)
+            return coordinates
+        finally:
+            source.to_mesh_clear()
+
+    bpy.context.view_layer.update()
+    base = {obj.name: evaluated(obj) for obj in meshes}
+    baked = []
+    for morph in morphs:
+        if any(obj.data.shape_keys and morph.name in obj.data.shape_keys.key_blocks for obj in meshes):
+            continue
+        for data in morph.data:
+            bone = armature.pose.bones.get(data.bone)
+            if bone is None:
+                continue
+            matrix = (bone.matrix_basis.to_3x3() @ Quaternion(*data.rotation.to_axis_angle()).to_matrix()).to_4x4()
+            matrix.translation = bone.location + data.location
+            bone.matrix_basis = matrix
+        bpy.context.view_layer.update()
+        moved = False
+        for obj in meshes:
+            delta = evaluated(obj) - base[obj.name]
+            if len(delta) != len(obj.data.vertices) * 3 or not len(delta) or float(numpy.abs(delta).max()) < 1e-6:
+                continue
+            if obj.data.shape_keys is None:
+                obj.shape_key_add(name="Basis", from_mix=False)
+            basis = numpy.empty(len(delta), dtype=numpy.float32)
+            obj.data.vertices.foreach_get("co", basis)
+            key = obj.shape_key_add(name=morph.name, from_mix=False)
+            key.data.foreach_set("co", basis + delta)
+            key.value = 0.0
+            moved = True
+        for bone in armature.pose.bones:
+            bone.matrix_basis = rest[bone.name]
+        if moved:
+            baked.append(morph.name)
+    for obj in meshes:
+        obj.show_only_shape_key, obj.active_shape_key_index = pinned[obj.name]
+    bpy.context.view_layer.update()
+    return baked
+
+
 def export_glb(output, config):
     expressions = config.get("vrm", {}).get("expressions", {})
     keep_morphs = {
@@ -136,12 +222,13 @@ def export_glb(output, config):
         for binds in group.values() if isinstance(binds, list)
         for bind in binds if isinstance(bind, dict) and isinstance(bind.get("morph"), str)
     }
-    for obj in bpy.context.scene.objects:
-        if obj.type != "MESH" or not obj.data.shape_keys:
-            continue
-        for key in list(obj.data.shape_keys.key_blocks)[1:]:
-            if key.name not in keep_morphs:
-                obj.shape_key_remove(key)
+    if not config.get("vrm", {}).get("preserve_all_morphs", True):
+        for obj in bpy.context.scene.objects:
+            if obj.type != "MESH" or not obj.data.shape_keys:
+                continue
+            for key in list(obj.data.shape_keys.key_blocks)[1:]:
+                if key.name not in keep_morphs:
+                    obj.shape_key_remove(key)
     meshes = [obj for obj in bpy.context.scene.objects if obj.type == "MESH"]
     if hasattr(bpy.ops.mmd_tools, "convert_materials") and meshes:
         bpy.ops.object.select_all(action="DESELECT")
@@ -158,6 +245,7 @@ def export_glb(output, config):
         "export_skins": True,
         "export_morph": True,
         "export_morph_normal": False,
+        "export_try_sparse_sk": True,
         "export_animations": False,
         "export_apply": False,
         "export_yup": True,
@@ -173,11 +261,30 @@ def write_inventory(output, source):
     armatures = []
     morphs = []
     materials = {}
+    weights_by_armature = {}
+    for obj in bpy.data.objects:
+        if obj.type != "MESH":
+            continue
+        armature = obj.find_armature()
+        if armature is None:
+            continue
+        weights = weights_by_armature.setdefault(armature.name, {})
+        groups = [group.name for group in obj.vertex_groups]
+        for vertex in obj.data.vertices:
+            for group in vertex.groups:
+                name = groups[group.group]
+                weights[name] = weights.get(name, 0) + group.weight
     for obj in bpy.data.objects:
         if obj.type == "ARMATURE":
+            weights = weights_by_armature.get(obj.name, {})
             armatures.append({
                 "object": obj.name,
                 "bones": [bone.name for bone in obj.data.bones],
+                "bone_details": [
+                    {"name": bone.name, "parent": bone.parent.name if bone.parent else None,
+                     "weight": round(weights.get(bone.name, 0), 4)}
+                    for bone in obj.data.bones
+                ],
             })
         if obj.type == "MESH":
             if obj.data.shape_keys:
@@ -223,7 +330,7 @@ def write_inventory(output, source):
 def main():
     mode, source, output, config, addon_path = script_arguments()
     clear_startup_scene()
-    enable_mmd_tools(addon_path)
+    addon = enable_mmd_tools(addon_path)
     # MMD Tools creates display meshes for rigid bodies. Exporting those puts
     # visible collider shapes in the avatar. VRM springs use the JSON config.
     import_model(source, config, include_physics=(mode == "inspect"))
@@ -233,7 +340,12 @@ def main():
         write_inventory(output, source)
         print(f"[mmd2vrm] Blender wrote inventory {output}")
     elif mode == "convert":
+        baked = bake_bone_morphs(config)
         export_glb(output, config)
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+        from blender_preserve import write_source_data
+        armatures = [obj for obj in bpy.context.scene.objects if obj.type == "ARMATURE"]
+        write_source_data(addon, source, output, config, armatures, baked_bone_morphs=baked)
         print(f"[mmd2vrm] Blender exported {output}")
     else:
         raise RuntimeError(f"Unknown mode: {mode}")

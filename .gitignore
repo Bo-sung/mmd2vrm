@@ -9,3 +9,12 @@ build/
 dist/
 .venv/
 venv/
+UnityTool/Library/
+UnityTool/Temp/
+UnityTool/Obj/
+UnityTool/Logs/
+UnityTool/UserSettings/
+UnityTool/Build/
+UnityTool/MemoryCaptures/
+UnityTool-*.log
+*.egg-info/

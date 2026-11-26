@@ -6,6 +6,7 @@ import json
 import io
 import math
 import struct
+import unicodedata
 import zlib
 from pathlib import Path
 
@@ -186,9 +187,7 @@ def build_humanoid(gltf, mappings):
     return {"humanBones": resolved}
 
 
-def build_expressions(gltf, config):
-    if not config:
-        return None
+def build_expressions(gltf, config, *, auto=False, groups=None, sides=None, extra=None):
     node_names = {}
     for index, node in enumerate(gltf.get("nodes", [])):
         if node.get("name"):
@@ -232,11 +231,193 @@ def build_expressions(gltf, config):
             if not isinstance(binds, list) or not binds:
                 raise ValueError(f"expressions.{kind}.{name} must be a non-empty array of morph binds")
             result[kind][name] = {"morphTargetBinds": [build_bind(bind, f"{kind}.{name}") for bind in binds]}
-    # Retain the keys as empty objects only if the expression config actually
-    # adds entries; this avoids emitting a redundant extension.
+    if auto:
+        add_automatic_expressions(gltf, result, groups or {}, sides, extra)
     if not result["preset"] and not result["custom"]:
         return None
     return result
+
+
+EXPRESSION_ALIASES = {
+    "blink": ("まばたき", "瞬き", "blink", "眨眼"),
+    "blinkLeft": ("左まばたき", "まばたき左", "blink_l", "blinkLeft"),
+    "blinkRight": ("右まばたき", "まばたき右", "blink_r", "blinkRight"),
+    "aa": ("あ", "aa", "a"), "ih": ("い", "ih", "i"), "ou": ("う", "ou", "u"),
+    "ee": ("え", "ee", "e"), "oh": ("お", "oh", "o"),
+    "happy": ("にこり", "にっこり", "笑い", "微笑み", "happy", "smile", "微笑"),
+    "angry": ("怒り", "angry", "生气", "怒り目"),
+    "sad": ("悲しみ", "困る", "sad", "悲伤", "悲しむ", "悲しい目"),
+    "relaxed": ("なごみ", "relaxed"),
+    "surprised": ("びっくり", "surprised", "惊讶"),
+}
+
+
+WINK_WORDS = ("ウィンク", "ウインク", "wink")
+BIND_KINDS = ("morphTargetBinds", "materialColorBinds", "textureTransformBinds")
+
+
+def _empty_binds():
+    return {kind: [] for kind in BIND_KINDS}
+
+
+def _combine(*entries):
+    """Merge bind sets; a later material/texture bind replaces an earlier one on the same slot."""
+    merged = _empty_binds()
+    for entry in entries:
+        merged["morphTargetBinds"].extend(entry["morphTargetBinds"])
+        for kind, key in (("materialColorBinds", ("material", "type")), ("textureTransformBinds", ("material",))):
+            for bind in entry[kind]:
+                merged[kind] = [b for b in merged[kind] if tuple(b[k] for k in key) != tuple(bind[k] for k in key)]
+                merged[kind].append(bind)
+    return merged
+
+
+def _scaled(entry, factor):
+    """Apply a group-morph factor: morph weights scale, colours and UV shifts move part of the way."""
+    return {
+        "morphTargetBinds": [{**bind, "weight": bind["weight"] * factor} for bind in entry["morphTargetBinds"]],
+        "materialColorBinds": [{**bind, "targetValue": [b + (t - b) * factor
+                                                         for b, t in zip(bind["_base"], bind["targetValue"])]}
+                               for bind in entry["materialColorBinds"]],
+        "textureTransformBinds": [{**bind, "offset": [v * factor for v in bind["offset"]],
+                                   "scale": [1 + (v - 1) * factor for v in bind["scale"]]}
+                                  for bind in entry["textureTransformBinds"]],
+    }
+
+
+def _expression(entry):
+    out = {}
+    for kind in BIND_KINDS:
+        binds = [{k: v for k, v in bind.items() if not k.startswith("_")} for bind in entry[kind]]
+        if binds:
+            out[kind] = binds
+    return out
+
+
+def material_morph_binds(gltf, material_morphs):
+    """Turn PMX material morph colour offsets into VRM materialColorBinds per morph name."""
+    materials = gltf.get("materials", [])
+    by_name = {}
+    for index, material in enumerate(materials):
+        by_name.setdefault(material.get("name"), index)
+    result, unresolved, alpha_enabled = {}, 0, set()
+    for name, item in (material_morphs or {}).items():
+        entry = _empty_binds()
+        for bind in item["binds"]:
+            index = by_name.get(bind["material"])
+            if index is None:
+                unresolved += 1
+                continue
+            pbr = materials[index].get("pbrMetallicRoughness", {})
+            base = list(pbr.get("baseColorFactor", [1.0, 1.0, 1.0, 1.0]))
+            if bind["op"] == "multiply":
+                target = [b * d for b, d in zip(base, bind["diffuse"])]
+            else:
+                target = [b + d for b, d in zip(base, bind["diffuse"])]
+            target = [max(0.0, min(1.0, v)) for v in target]
+            entry["materialColorBinds"].append({"material": index, "type": "color", "targetValue": target, "_base": base})
+            # Fading an opaque material needs an alpha mode that reads alpha.
+            if target[3] < base[3] - .01 and materials[index].get("alphaMode", "OPAQUE") == "OPAQUE":
+                if target[3] <= .01:
+                    materials[index]["alphaMode"] = "MASK"
+                    materials[index]["alphaCutoff"] = .5
+                else:
+                    materials[index]["alphaMode"] = "BLEND"
+                alpha_enabled.add(materials[index].get("name"))
+        if entry["materialColorBinds"]:
+            result[name] = entry
+    return result, unresolved, sorted(alpha_enabled)
+
+
+def uv_morph_binds(gltf, uv_morphs):
+    """Turn whole-material PMX UV shifts into VRM textureTransformBinds per morph name."""
+    by_name = {}
+    for index, material in enumerate(gltf.get("materials", [])):
+        by_name.setdefault(material.get("name"), index)
+    result = {}
+    for name, item in (uv_morphs or {}).items():
+        binds = [{"material": by_name[b["material"]], "scale": [1.0, 1.0], "offset": list(b["offset"])}
+                 for b in item["binds"] if b["material"] in by_name]
+        if binds and len(binds) == len(item["binds"]):
+            result[name] = {**_empty_binds(), "textureTransformBinds": binds}
+    return result
+
+
+def add_side_winks(result, by_name, sides, normalized):
+    """Map MMD wink morphs to blinkLeft/blinkRight using measured morph sides."""
+    for preset, side in (("blinkLeft", "left"), ("blinkRight", "right")):
+        if preset in result["preset"]:
+            continue
+        names = [name for name in by_name if sides.get(name) == side
+                 and any(word in normalized(name) for word in WINK_WORDS)]
+        # ウィンク２ is the plain eye closure; ウィンク is the smiling one.
+        names.sort(key=lambda name: ("2" not in normalized(name), len(name)))
+        if names:
+            result["preset"][preset] = _expression(by_name[names[0]])
+
+
+def add_automatic_expressions(gltf, result, groups, sides=None, extra=None):
+    by_name = {}
+    for node_index, node in enumerate(gltf.get("nodes", [])):
+        if "mesh" not in node:
+            continue
+        mesh = gltf["meshes"][node["mesh"]]
+        names = mesh.get("extras", {}).get("targetNames", [])
+        count = min((len(p.get("targets", [])) for p in mesh["primitives"]), default=0)
+        for index, name in enumerate(names[:count]):
+            by_name.setdefault(name, _empty_binds())["morphTargetBinds"].append(
+                {"node": node_index, "index": index, "weight": 1.0})
+    for name, entry in (extra or {}).items():
+        by_name[name] = _combine(by_name[name], entry) if name in by_name else entry
+    for name, components in groups.items():
+        if name in by_name:
+            continue
+        parts = [_scaled(by_name[target], weight) for target, weight in components.items() if target in by_name]
+        if parts:
+            by_name[name] = _combine(*parts)
+
+    def normalized(name):
+        return unicodedata.normalize("NFKC", name).strip().casefold()
+
+    lookup = {}
+    for name in by_name:
+        lookup.setdefault(normalized(name), name)
+    for preset, aliases in EXPRESSION_ALIASES.items():
+        if preset in result["preset"]:
+            continue
+        for alias in aliases:
+            name = lookup.get(normalized(alias))
+            if name is not None:
+                result["preset"][preset] = _expression(by_name[name])
+                break
+            # Some rigs only ship per-side variants (びっくり左 + びっくり右); bind both.
+            halves = [lookup.get(normalized(alias + suffix)) for suffix in ("左", "右")]
+            if preset not in ("blinkLeft", "blinkRight") and all(halves):
+                result["preset"][preset] = _expression(_combine(by_name[halves[0]], by_name[halves[1]]))
+                break
+    add_side_winks(result, by_name, sides or {}, normalized)
+
+    existing = set(map(normalized, result["custom"]))
+    reserved = set(map(normalized, PRESET_EXPRESSIONS))
+    for name, entry in by_name.items():
+        if name in result["custom"]:
+            continue
+        key = name.strip() or "MMD morph"
+        if normalized(key) in reserved or normalized(key) in existing:
+            key = "MMD: " + key
+        while normalized(key) in existing:
+            key += "_"
+        existing.add(normalized(key))
+        result["custom"][key] = _expression(entry)
+
+
+def append_generated_tips(gltf, tips):
+    nodes = gltf["nodes"]
+    by_name = {node.get("name"): index for index, node in enumerate(nodes)}
+    for tip in tips:
+        parent = nodes[by_name[tip["parent"]]]
+        parent.setdefault("children", []).append(len(nodes))
+        nodes.append({"name": tip["name"], "translation": tip["translation"]})
 
 
 def finite_number(value, name, minimum=None):
@@ -393,56 +574,357 @@ def apply_unlit(gltf, enabled):
     return bool(gltf.get("materials"))
 
 
+COMPONENT_FORMATS = {5120: "b", 5121: "B", 5122: "h", 5123: "H", 5125: "I", 5126: "f"}
+TYPE_SIZES = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}
+
+
+def read_accessor(gltf, binary, index):
+    """Return accessor elements as tuples (dense accessors; sparse data is applied)."""
+    accessor = gltf["accessors"][index]
+    fmt = COMPONENT_FORMATS[accessor["componentType"]]
+    width = TYPE_SIZES[accessor["type"]]
+    count = accessor["count"]
+    item = struct.calcsize("<" + fmt)
+    if "bufferView" in accessor:
+        view = gltf["bufferViews"][accessor["bufferView"]]
+        stride = view.get("byteStride") or item * width
+        start = view.get("byteOffset", 0) + accessor.get("byteOffset", 0)
+        unpack = struct.Struct("<" + fmt * width).unpack_from
+        values = [unpack(binary, start + i * stride) for i in range(count)]
+    else:
+        values = [(0,) * width for _ in range(count)]
+    sparse = accessor.get("sparse")
+    if sparse:
+        index_fmt = COMPONENT_FORMATS[sparse["indices"]["componentType"]]
+        index_view = gltf["bufferViews"][sparse["indices"]["bufferView"]]
+        index_start = index_view.get("byteOffset", 0) + sparse["indices"].get("byteOffset", 0)
+        value_view = gltf["bufferViews"][sparse["values"]["bufferView"]]
+        value_start = value_view.get("byteOffset", 0) + sparse["values"].get("byteOffset", 0)
+        unpack = struct.Struct("<" + fmt * width).unpack_from
+        index_size = struct.calcsize("<" + index_fmt)
+        for k in range(sparse["count"]):
+            (target,) = struct.unpack_from("<" + index_fmt, binary, index_start + k * index_size)
+            values[target] = unpack(binary, value_start + k * item * width)
+    if accessor.get("normalized") and fmt != "f":
+        scale = float((1 << (8 * item - fmt.islower())) - 1)
+        values = [tuple(max(c / scale, -1.0) for c in v) for v in values]
+    return values
+
+
+def material_uv_alpha(gltf, binary, image_loader):
+    """Alpha histogram of each material's base texture, restricted to the UV area it uses.
+
+    Atlases often share one texture between opaque skin and cut-out lashes, so
+    statistics over the whole image make every material on that atlas translucent.
+    """
+    from PIL import ImageDraw, Image
+
+    regions = {}
+    for mesh in gltf.get("meshes", []):
+        for primitive in mesh.get("primitives", []):
+            material = primitive.get("material")
+            if material is None or primitive.get("mode", 4) != 4:
+                continue
+            info = gltf["materials"][material].get("pbrMetallicRoughness", {}).get("baseColorTexture")
+            if not info:
+                continue
+            uv_name = f"TEXCOORD_{info.get('texCoord', 0)}"
+            if uv_name not in primitive.get("attributes", {}):
+                continue
+            regions.setdefault(material, []).append((primitive["attributes"][uv_name], primitive.get("indices")))
+    stats = {}
+    for material, parts in regions.items():
+        texture = gltf["materials"][material]["pbrMetallicRoughness"]["baseColorTexture"]["index"]
+        alpha = image_loader(texture)
+        if alpha is None:
+            continue
+        width, height = alpha.size
+        mask = Image.new("L", alpha.size, 0)
+        draw = ImageDraw.Draw(mask)
+        for uv_index, indices_index in parts:
+            uvs = read_accessor(gltf, binary, uv_index)
+            indices = [i for (i,) in read_accessor(gltf, binary, indices_index)] if indices_index is not None else list(range(len(uvs)))
+            for k in range(0, len(indices) - 2, 3):
+                triangle = [uvs[indices[k]], uvs[indices[k + 1]], uvs[indices[k + 2]]]
+                du = math.floor(min(u for u, _ in triangle))
+                dv = math.floor(min(v for _, v in triangle))
+                draw.polygon([((u - du) * width, (v - dv) * height) for u, v in triangle], fill=255)
+        histogram = alpha.histogram(mask=mask)
+        covered = sum(histogram)
+        if covered:
+            stats[material] = {"covered": covered, "opaque": sum(histogram[250:]) / covered,
+                               "clear": sum(histogram[:6]) / covered}
+    return stats
+
+
+def classify_alpha(stats):
+    opaque, clear = stats["opaque"], stats["clear"]
+    partial = 1.0 - opaque - clear
+    # No fully clear pixels means nothing is cut out; the soft pixels are edge antialiasing.
+    if opaque >= ALPHA_OPAQUE_SHARE or (clear <= 0.002 and opaque >= 0.95):
+        return "OPAQUE"
+    if partial <= ALPHA_MASK_PARTIAL_SHARE:
+        return "MASK"
+    return "BLEND"
+
+
+ALPHA_OPAQUE_SHARE = 0.99
+ALPHA_MASK_PARTIAL_SHARE = 0.03
+
+
 def normalize_alpha_modes(gltf, chunks, config):
-    """Remove accidental BLEND modes and retain transparency only where texture alpha needs it."""
+    """Choose each material's alpha mode; returns {material name: decision} or None without Pillow."""
     try:
         from PIL import Image
     except ImportError:
-        return
+        return None
     binary = next((payload for kind, payload in chunks if kind == BIN_CHUNK), b"")
     views = gltf.get("bufferViews", [])
     images = gltf.get("images", [])
     textures = gltf.get("textures", [])
-    alpha_cache = {}
+    alpha_images = {}
 
-    def alpha_mode(texture_info):
-        texture_index = texture_info.get("index")
+    def load_alpha(texture_index):
         if texture_index is None or not 0 <= texture_index < len(textures):
-            return "OPAQUE"
+            return None
         image_index = textures[texture_index].get("source")
         if image_index is None or not 0 <= image_index < len(images):
-            return "OPAQUE"
-        if image_index not in alpha_cache:
+            return None
+        if image_index not in alpha_images:
             view_index = images[image_index].get("bufferView")
             if view_index is None or not 0 <= view_index < len(views):
-                alpha_cache[image_index] = "OPAQUE"
+                alpha_images[image_index] = None
             else:
                 view = views[view_index]
                 start = view.get("byteOffset", 0)
                 encoded = binary[start:start + view["byteLength"]]
-                image = Image.open(io.BytesIO(encoded)).convert("RGBA")
-                alpha = image.getchannel("A")
-                extrema = alpha.getextrema()
-                if extrema == (255, 255):
-                    mode = "OPAQUE"
-                else:
-                    values = set(alpha.getdata())
-                    mode = "MASK" if values.issubset({0, 255}) else "BLEND"
-                alpha_cache[image_index] = mode
-        return alpha_cache[image_index]
+                alpha_images[image_index] = Image.open(io.BytesIO(encoded)).convert("RGBA").getchannel("A")
+        return alpha_images[image_index]
 
+    def whole_texture_mode(texture_info):
+        alpha = load_alpha(texture_info.get("index"))
+        if alpha is None:
+            return "OPAQUE"
+        histogram = alpha.histogram()
+        total = sum(histogram)
+        return classify_alpha({"opaque": sum(histogram[250:]) / total, "clear": sum(histogram[:6]) / total})
+
+    region_stats = material_uv_alpha(gltf, binary, load_alpha)
     overrides = config.get("material_alpha_overrides", {})
-    for material in gltf.get("materials", []):
+    decisions = {}
+    for material_index, material in enumerate(gltf.get("materials", [])):
         texture = material.get("pbrMetallicRoughness", {}).get("baseColorTexture")
         override = overrides.get(material.get("name"))
         mode = override.get("mode") if isinstance(override, dict) else override
-        mode = mode or (alpha_mode(texture) if texture else "OPAQUE")
+        stats = region_stats.get(material_index)
+        source = "override" if mode else "uv_area" if stats else "whole_texture" if texture else "no_texture"
+        if not mode and texture:
+            mode = classify_alpha(stats) if stats else whole_texture_mode(texture)
+        mode = mode or "OPAQUE"
+        decision = {"mode": mode, "source": source}
+        if stats:
+            decision.update(opaque=round(stats["opaque"], 4), clear=round(stats["clear"], 4))
+        decisions[material.get("name")] = decision
         material["alphaMode"] = mode
         if mode == "MASK":
             cutoff = override.get("cutoff", 0.5) if isinstance(override, dict) else 0.5
             material["alphaCutoff"] = finite_number(cutoff, f"material {material.get('name')}.alphaCutoff", 0)
         else:
             material.pop("alphaCutoff", None)
+    return decisions
+
+
+def _qmul(a, b):
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return (aw * bx + ax * bw + ay * bz - az * by, aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw, aw * bw - ax * bx - ay * by - az * bz)
+
+
+def _qconj(q):
+    return (-q[0], -q[1], -q[2], q[3])
+
+
+def _qrot(q, v):
+    x, y, z, w = q
+    tx, ty, tz = 2 * (y * v[2] - z * v[1]), 2 * (z * v[0] - x * v[2]), 2 * (x * v[1] - y * v[0])
+    return (v[0] + w * tx + y * tz - z * ty, v[1] + w * ty + z * tx - x * tz, v[2] + w * tz + x * ty - y * tx)
+
+
+def _unit(v):
+    length = math.sqrt(sum(c * c for c in v))
+    return tuple(c / length for c in v) if length > 1e-9 else None
+
+
+def _arc(a, b):
+    """Shortest rotation taking unit vector a onto unit vector b."""
+    dot = sum(x * y for x, y in zip(a, b))
+    if dot < -0.999999:
+        axis = _unit((0.0, -a[2], a[1])) or _unit((-a[2], 0.0, a[0]))
+        return (*axis, 0.0)
+    cross = (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+    q = (*cross, 1.0 + dot)
+    norm = math.sqrt(sum(c * c for c in q))
+    return tuple(c / norm for c in q)
+
+
+def _world_transforms(nodes):
+    """Model-space position and rotation of every node (TRS nodes, uniform scale)."""
+    parents = {child: index for index, node in enumerate(nodes) for child in node.get("children", [])}
+    cache = {}
+
+    def resolve(index):
+        if index not in cache:
+            node = nodes[index]
+            if "matrix" in node:
+                raise ValueError(f"T-pose normalization needs TRS nodes; node {node.get('name')!r} uses a matrix")
+            t = node.get("translation", [0.0, 0.0, 0.0])
+            r = tuple(node.get("rotation", [0.0, 0.0, 0.0, 1.0]))
+            s = node.get("scale", [1.0, 1.0, 1.0])[0]
+            if index in parents:
+                ppos, prot, pscale = resolve(parents[index])
+                offset = _qrot(prot, tuple(c * pscale for c in t))
+                cache[index] = (tuple(p + o for p, o in zip(ppos, offset)), _qmul(prot, r), pscale * s)
+            else:
+                cache[index] = (tuple(t), r, s)
+        return cache[index]
+
+    return resolve, parents
+
+
+def normalize_tpose(gltf, human_bones, max_finger_degrees=60.0):
+    """Rotate arm, hand, and finger nodes into the VRM T-pose.
+
+    MMD models are authored in an A-pose. VRM 1.0 requires the rest pose to *look*
+    like a T-pose, so only node rotations change; inverse bind matrices stay as
+    authored and the skinned mesh follows the new rest pose.
+    """
+    nodes = gltf.get("nodes", [])
+    bones = {name: entry["node"] for name, entry in human_bones.items()}
+    adjustments = {}
+
+    def align(bone, child, target, limit=None, horizontal=False):
+        if bone not in bones or child not in bones:
+            return
+        resolve, parents = _world_transforms(nodes)
+        position, rotation, _ = resolve(bones[bone])
+        offset = [c - p for c, p in zip(resolve(bones[child])[0], position)]
+        if horizontal:
+            offset[1] = 0.0  # turn about the vertical axis only
+        direction = _unit(tuple(offset))
+        if direction is None:
+            return
+        angle = math.degrees(math.acos(max(-1.0, min(1.0, sum(d * t for d, t in zip(direction, target))))))
+        if angle < 0.5 or (limit is not None and angle > limit):
+            return
+        parent = parents.get(bones[bone])
+        parent_rotation = resolve(parent)[1] if parent is not None else (0.0, 0.0, 0.0, 1.0)
+        local = _qmul(_qconj(parent_rotation), _qmul(_arc(direction, target), rotation))
+        norm = math.sqrt(sum(c * c for c in local))
+        nodes[bones[bone]]["rotation"] = [c / norm for c in local]
+        adjustments[bone] = round(angle, 1)
+
+    for side, sign in (("left", 1.0), ("right", -1.0)):
+        along = (sign, 0.0, 0.0)
+        align(f"{side}UpperArm", f"{side}LowerArm", along)
+        align(f"{side}LowerArm", f"{side}Hand", along)
+        tip = next((f"{side}{finger}Proximal" for finger in ("Middle", "Index", "Ring", "Little")
+                    if f"{side}{finger}Proximal" in bones), None)
+        if tip:
+            align(f"{side}Hand", tip, along)
+        for finger in ("Index", "Middle", "Ring", "Little"):
+            align(f"{side}{finger}Proximal", f"{side}{finger}Intermediate", along, max_finger_degrees)
+            align(f"{side}{finger}Intermediate", f"{side}{finger}Distal", along, max_finger_degrees)
+        thumb = _unit((sign, 0.0, 1.0))
+        align(f"{side}ThumbMetacarpal", f"{side}ThumbProximal", thumb, max_finger_degrees)
+        align(f"{side}ThumbProximal", f"{side}ThumbDistal", thumb, max_finger_degrees)
+        # Definition 1.2: toes point along +Z.
+        align(f"{side}Foot", f"{side}Toes", (0.0, 0.0, 1.0), 45.0, horizontal=True)
+    return adjustments
+
+
+def ground_model(gltf, human_bones, tolerance=0.005):
+    """VRM T-pose definition 1.3: the soles touch Y = 0. Returns the applied shift in metres."""
+    nodes = gltf.get("nodes", [])
+    lowest = None
+    for node in nodes:
+        if "skin" not in node or "mesh" not in node:
+            continue
+        for primitive in gltf["meshes"][node["mesh"]].get("primitives", []):
+            accessor = gltf["accessors"][primitive["attributes"]["POSITION"]]
+            if "min" in accessor:
+                lowest = accessor["min"][1] if lowest is None else min(lowest, accessor["min"][1])
+    if lowest is None or abs(lowest) <= tolerance or abs(lowest) > 0.5:
+        return 0.0
+    parents = {child: index for index, node in enumerate(nodes) for child in node.get("children", [])}
+    root = human_bones["hips"]["node"]
+    while root in parents:
+        root = parents[root]
+    if "matrix" in nodes[root]:
+        return 0.0
+    translation = list(nodes[root].get("translation", [0.0, 0.0, 0.0]))
+    translation[1] -= lowest
+    nodes[root]["translation"] = translation
+    return round(-lowest, 4)
+
+
+def build_first_person(gltf):
+    """Let runtimes split head geometry for first-person views (VRM firstPerson "auto")."""
+    annotations = [{"node": index, "type": "auto"} for index, node in enumerate(gltf.get("nodes", []))
+                   if "mesh" in node and "skin" in node]
+    return {"meshAnnotations": annotations} if annotations else None
+
+
+def humanoid_bones_without_deformation(gltf, binary, human_bones):
+    """Humanoid bones whose segment (down to the next humanoid bone) moves no vertex.
+
+    MMD rigs often keep an unweighted IK bone (足) beside the weighted D bone (足D);
+    mapping the IK bone produces a limb that rotates without moving the mesh.
+    """
+    nodes = gltf.get("nodes", [])
+    weighted = set()
+    for node in nodes:
+        if "skin" not in node or "mesh" not in node:
+            continue
+        joints = gltf["skins"][node["skin"]]["joints"]
+        for primitive in gltf["meshes"][node["mesh"]].get("primitives", []):
+            attributes = primitive.get("attributes", {})
+            for set_index in range(4):
+                if f"JOINTS_{set_index}" not in attributes or f"WEIGHTS_{set_index}" not in attributes:
+                    break
+                pairs = zip(read_accessor(gltf, binary, attributes[f"JOINTS_{set_index}"]),
+                            read_accessor(gltf, binary, attributes[f"WEIGHTS_{set_index}"]))
+                for indices, weights in pairs:
+                    weighted.update(joints[j] for j, w in zip(indices, weights) if w > 0)
+    mapped = {entry["node"] for entry in human_bones.values()}
+    dead = []
+    for bone, entry in sorted(human_bones.items()):
+        stack = [entry["node"]]
+        while stack:
+            current = stack.pop()
+            if current in weighted:
+                break
+            stack.extend(child for child in nodes[current].get("children", []) if child not in mapped)
+        else:
+            if bone != "hips":
+                dead.append(f"{bone}={nodes[entry['node']].get('name')}")
+    return dead
+
+
+def build_look_at(gltf, human_bones):
+    """Bone-type lookAt for rigs with both eye bones mapped."""
+    if not {"head", "leftEye", "rightEye"} <= human_bones.keys():
+        return None
+    resolve, _ = _world_transforms(gltf.get("nodes", []))
+    head_position, head_rotation, head_scale = resolve(human_bones["head"]["node"])
+    left, right = resolve(human_bones["leftEye"]["node"])[0], resolve(human_bones["rightEye"]["node"])[0]
+    middle = tuple((a + b) * .5 - h for a, b, h in zip(left, right, head_position))
+    offset = [c / head_scale for c in _qrot(_qconj(head_rotation), middle)]
+    horizontal = {"inputMaxValue": 90.0, "outputScale": 10.0}
+    vertical = {"inputMaxValue": 90.0, "outputScale": 10.0}
+    return {"type": "bone", "offsetFromHeadBone": offset,
+            "rangeMapHorizontalInner": dict(horizontal), "rangeMapHorizontalOuter": dict(horizontal),
+            "rangeMapVerticalDown": dict(vertical), "rangeMapVerticalUp": dict(vertical)}
 
 
 def set_skin_roots(gltf):
@@ -476,23 +958,80 @@ def set_skin_roots(gltf):
             raise ValueError("Skin skeleton is not an ancestor of all joints")
 
 
-def inject_vrm(input_path: Path, output_path: Path, config: dict) -> dict:
+MORPH_TYPE_LABELS = {"2": "bone", "3": "uv", "4": "extra_uv1", "5": "extra_uv2", "6": "extra_uv3",
+                     "7": "extra_uv4", "8": "material", "9": "flip", "10": "impulse"}
+ESSENTIAL_PRESETS = ("aa", "ih", "ou", "ee", "oh", "blink", "blinkLeft", "blinkRight")
+
+
+def build_warnings(report, alpha_decisions, source_data, unresolved_material_binds):
+    """Problems a person should look at, as {code, message, items}; the GUI shows these."""
+    warnings = []
+
+    def add(code, message, items=()):
+        warnings.append({"code": code, "message": message, "items": list(items)})
+
+    if alpha_decisions is None:
+        add("alpha_skipped", "Pillow is not installed for this Python, so material alpha modes were not "
+            "checked and every material kept Blender's alpha mode. Install it with: pip install Pillow")
+    if report["humanoid_bones_without_deformation"]:
+        add("humanoid_no_deform", "These humanoid bones move no vertices; map the bones that carry the skin "
+            "weights instead (for MMD legs this is usually the D bone chain).", report["humanoid_bones_without_deformation"])
+    missing = source_data.get("missing_textures", [])
+    if missing:
+        add("missing_textures", "The source model references texture files that are not in its folder.",
+            [f"{item['file']} <- {', '.join(item['used_by'][:3])}" for item in missing])
+    if report["unsupported_source_morph_types"]:
+        add("unsupported_morphs", "Some MMD morphs could not be converted and were left out.",
+            [f"{label}: {count}" for label, count in report["unsupported_source_morph_types"].items()])
+    partial = sorted(set(source_data.get("partial_morphs", [])) | set(report["partial_or_unsupported_group_morphs"]))
+    if partial:
+        add("partial_morphs", "These morphs were converted only in part.", partial)
+    if unresolved_material_binds:
+        add("material_morph_unresolved", f"{unresolved_material_binds} material morph bindings name a material "
+            "that is not in the exported model.")
+    if report["missing_essential_presets"]:
+        add("missing_presets", "Lip-sync or blink presets have no matching morph.", report["missing_essential_presets"])
+    return warnings
+
+
+def inject_vrm(input_path: Path, output_path: Path, config: dict, *, source_data: dict | None = None) -> dict:
     vrm_config = config.get("vrm")
     if not isinstance(vrm_config, dict):
         raise ValueError("Config must contain a vrm object")
     gltf, chunks = read_glb(input_path)
     if not isinstance(gltf.get("asset"), dict) or gltf["asset"].get("version") != "2.0":
         raise ValueError("Input GLB is missing asset.version 2.0")
+    binary = next((payload for kind, payload in chunks if kind == BIN_CHUNK), b"")
     set_skin_roots(gltf)
-    normalize_alpha_modes(gltf, chunks, config)
+    alpha_decisions = normalize_alpha_modes(gltf, chunks, config)
     meta = validate_meta(vrm_config.get("meta"))
     humanoid = build_humanoid(gltf, vrm_config.get("human_bones", {}))
+    normalize = vrm_config.get("normalize_t_pose", True)
+    tpose = normalize_tpose(gltf, humanoid["humanBones"]) if normalize else {}
+    ground_shift = ground_model(gltf, humanoid["humanBones"]) if normalize else 0.0
     vrm_extension = {
         "specVersion": "1.0",
         "humanoid": humanoid,
         "meta": meta,
     }
-    expressions = build_expressions(gltf, vrm_config.get("expressions", {}))
+    look_at = build_look_at(gltf, humanoid["humanBones"])
+    if look_at:
+        vrm_extension["lookAt"] = look_at
+    first_person = build_first_person(gltf)
+    if first_person:
+        vrm_extension["firstPerson"] = first_person
+    source_data = source_data or {}
+    material_binds, unresolved_material_binds, alpha_enabled = material_morph_binds(gltf, source_data.get("material_morphs"))
+    uv_binds = uv_morph_binds(gltf, source_data.get("uv_morphs"))
+    for name in alpha_enabled:
+        if alpha_decisions is not None and name in alpha_decisions:
+            alpha_decisions[name] = {**alpha_decisions[name], "mode": next(
+                m.get("alphaMode") for m in gltf["materials"] if m.get("name") == name), "source": "material_morph"}
+    expressions = build_expressions(gltf, vrm_config.get("expressions", {}),
+                                    auto=vrm_config.get("preserve_all_morphs", True),
+                                    groups=source_data.get("group_morphs"),
+                                    sides=source_data.get("morph_sides"),
+                                    extra={**uv_binds, **material_binds})
     if expressions is not None:
         vrm_extension["expressions"] = expressions
     extensions = gltf.setdefault("extensions", {})
@@ -504,7 +1043,13 @@ def inject_vrm(input_path: Path, output_path: Path, config: dict) -> dict:
     required.add("VRMC_vrm")
     gltf["extensionsRequired"] = sorted(required)
 
-    spring = build_spring_bone(gltf, vrm_config.get("spring_bone", {}))
+    spring_config = vrm_config.get("spring_bone", {})
+    auto_spring = False
+    if not spring_config.get("springs") and vrm_config.get("auto_spring_bones", True) and "spring_bone" in source_data:
+        spring_config = source_data["spring_bone"]
+        append_generated_tips(gltf, spring_config.get("generated_tips", []))
+        auto_spring = True
+    spring = build_spring_bone(gltf, spring_config)
     if spring is not None and spring["springs"]:
         extensions["VRMC_springBone"] = spring
         gltf["extensionsUsed"] = sorted(set(gltf["extensionsUsed"]) | {"VRMC_springBone"})
@@ -520,14 +1065,43 @@ def inject_vrm(input_path: Path, output_path: Path, config: dict) -> dict:
     write_glb(output_path, gltf, chunks)
     # Re-read the output to catch container and JSON serialization errors early.
     checked, _ = read_glb(output_path)
+    morph_types = source_data.get("morph_types", {})
+    converted = source_data.get("converted_morph_types", {})
+    presets = expressions["preset"] if expressions else {}
     report = {
         "output": str(output_path),
         "format": "VRM 1.0 (GLB 2.0)",
         "humanoid_bones": sorted(humanoid["humanBones"].keys()),
+        "t_pose_adjustments_deg": tpose,
+        "ground_shift_m": ground_shift,
+        "humanoid_bones_without_deformation": humanoid_bones_without_deformation(gltf, binary, humanoid["humanBones"]),
+        "look_at": look_at["type"] if look_at else None,
+        "first_person_annotations": len(first_person["meshAnnotations"]) if first_person else 0,
         "expression_count": sum(len(group) for group in expressions.values()) if expressions else 0,
+        "preset_expression_count": len(presets),
+        "custom_expression_count": len(expressions["custom"]) if expressions else 0,
+        "preset_expressions": sorted(presets),
+        "missing_essential_presets": [name for name in ESSENTIAL_PRESETS if name not in presets],
+        "morph_target_count": sum(len(mesh.get("extras", {}).get("targetNames", [])) for mesh in checked.get("meshes", [])),
+        "material_morph_expressions": len(material_binds),
+        "uv_morph_expressions": len(uv_binds),
         "spring_count": len(spring["springs"]) if spring else 0,
+        "spring_collider_count": len(spring["colliders"]) if spring else 0,
+        "auto_spring_approximation": auto_spring and bool(spring and spring["springs"]),
+        "source_physics": source_data.get("physics", {}),
+        "source_morph_types": morph_types,
+        "converted_source_morph_types": {MORPH_TYPE_LABELS[k]: v for k, v in converted.items() if k in MORPH_TYPE_LABELS},
+        "partial_or_unsupported_group_morphs": source_data.get("partial_or_unsupported_groups", []),
+        "unsupported_source_morph_types": {
+            label: morph_types[kind] - converted.get(kind, 0)
+            for kind, label in MORPH_TYPE_LABELS.items()
+            if morph_types.get(kind, 0) - converted.get(kind, 0) > 0
+        },
+        "missing_source_textures": source_data.get("missing_textures", []),
+        "material_alpha": alpha_decisions,
         "mtoon_material_count": len(checked.get("materials", [])) if mtoon_added else 0,
         "unlit_material_count": len(checked.get("materials", [])) if unlit_added else 0,
         "extensions_used": checked.get("extensionsUsed", []),
     }
+    report["warnings"] = build_warnings(report, alpha_decisions, source_data, unresolved_material_binds)
     return report

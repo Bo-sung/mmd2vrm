@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mmd2vrm"
+version = "0.2.0"
+description = "PMX/PMD to VRM 1.0 conversion pipeline"
+requires-python = ">=3.10"
+dependencies = ["Pillow>=10"]
+
+[project.scripts]
+mmd2vrm = "mmd2vrm:main"
+
+[tool.setuptools]
+py-modules = ["mmd2vrm", "mmd2vrm_backend", "blender_import_export", "blender_preserve", "vrm_injector", "config_draft", "mmd2vrm_batch"]
