@@ -277,12 +277,19 @@ def write_inventory(output, source):
     for obj in bpy.data.objects:
         if obj.type == "ARMATURE":
             weights = weights_by_armature.get(obj.name, {})
+
+            def gltf_point(local, matrix=obj.matrix_world):
+                # Blender Z-up to glTF Y-up, the space the converted model uses.
+                point = matrix @ local
+                return [round(point.x, 5), round(point.z, 5), round(-point.y, 5)]
+
             armatures.append({
                 "object": obj.name,
                 "bones": [bone.name for bone in obj.data.bones],
                 "bone_details": [
                     {"name": bone.name, "parent": bone.parent.name if bone.parent else None,
-                     "weight": round(weights.get(bone.name, 0), 4)}
+                     "weight": round(weights.get(bone.name, 0), 4),
+                     "head": gltf_point(bone.head_local), "tail": gltf_point(bone.tail_local)}
                     for bone in obj.data.bones
                 ],
             })

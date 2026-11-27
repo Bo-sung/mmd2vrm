@@ -958,6 +958,99 @@ def set_skin_roots(gltf):
             raise ValueError("Skin skeleton is not an ancestor of all joints")
 
 
+def build_auto_springs(gltf, graph, protected_names):
+    """Assemble VRM spring chains from the Blender stage's physics graph.
+
+    Runs in the VRM stage so that changing ``vrm.human_bones`` (the protected bones a
+    chain may not cross) does not require a new Blender run. Call it before the
+    T-pose rotation: the graph's tails are measured in the source rest pose.
+    """
+    nodes = gltf.get("nodes", [])
+    resolve, parents = _world_transforms(nodes)
+    skinned = [j for skin in gltf.get("skins", []) for j in skin["joints"]]
+    name_counts = {}
+    for index in set(skinned):
+        name_counts[nodes[index].get("name")] = name_counts.get(nodes[index].get("name"), 0) + 1
+    protected = set(protected_names)
+    tail_targets = {int(k): v for k, v in graph.get("tail_targets", {}).items()}
+    candidates = {int(k): v for k, v in graph.get("dynamic", {}).items() if v["name"] not in protected}
+    skipped = sum(1 for entry in candidates.values() if not entry["deforms"])
+    dynamic = {index: entry for index, entry in candidates.items() if entry["deforms"]}
+
+    # Connect each node to the closest dynamic ancestor, preserving the source hierarchy.
+    children, roots = {}, []
+    for index in sorted(dynamic):
+        parent = parents.get(index)
+        while parent is not None and parent not in dynamic and nodes[parent].get("name") not in protected:
+            parent = parents.get(parent)
+        if parent in dynamic:
+            children.setdefault(parent, []).append(index)
+        else:
+            roots.append(index)
+
+    position = lambda index: resolve(index)[0]
+
+    def continuation_rank(index, child):
+        # Prefer the PMX tail target, then the child best aligned with the bone's own direction.
+        origin, tail = position(index), dynamic[index].get("tail")
+        alignment = 0.0
+        if tail is not None:
+            along = _unit(tuple(t - o for t, o in zip(tail, origin)))
+            offset = _unit(tuple(c - o for c, o in zip(position(child), origin)))
+            if along and offset:
+                alignment = sum(a * b for a, b in zip(along, offset))
+        return (tail_targets.get(index) != child, -alignment)
+
+    def permits(a, b):
+        return 0 <= b["group"] <= 15 and bool(a["mask"] & (1 << b["group"]))
+
+    colliders = graph.get("colliders", [])
+    springs, tips, groups, used = [], [], {}, set()
+    occupied = {node.get("name") for node in nodes}
+    while roots:
+        path = [roots.pop(0)]
+        while children.get(path[-1]):
+            ordered = sorted(children[path[-1]], key=lambda child: continuation_rank(path[-1], child))
+            path.append(ordered[0])
+            roots.extend(ordered[1:])
+        names = [nodes[index]["name"] for index in path]
+        if any(name_counts.get(name, 0) != 1 for name in names):
+            continue
+        leaf = path[-1]
+        leaf_position, leaf_rotation, leaf_scale = resolve(leaf)
+        tip = dynamic[leaf].get("tail")
+        if tip is None or math.dist(tip, leaf_position) < .001:
+            direction = _unit(tuple(a - b for a, b in zip(leaf_position, position(parents[leaf])))) if leaf in parents else None
+            direction = direction or (0.0, -1.0, 0.0)
+            tip = [p + d * .035 for p, d in zip(leaf_position, direction)]
+        tip_name = f"__MMD2VRM_SpringTip_{leaf}"
+        while tip_name in occupied:
+            tip_name += "_"
+        occupied.add(tip_name)
+        local = _qrot(_qconj(leaf_rotation), tuple(t - p for t, p in zip(tip, leaf_position)))
+        tips.append({"name": tip_name, "parent": names[-1], "translation": [c / leaf_scale for c in local]})
+        # A chain shares a collision group. Use only collisions allowed by every source body in it.
+        allowed = tuple(item["name"] for item in colliders
+                        if all(permits(dynamic[i], item) and permits(item, dynamic[i]) for i in path))
+        refs = []
+        if allowed:
+            groups.setdefault(allowed, f"mmd_collision_{len(groups)}")
+            refs.append(groups[allowed])
+            used.update(allowed)
+        springs.append({"name": names[0], "joints": names + [tip_name],
+                        "joint_settings": [dynamic[i]["settings"] for i in path], "collider_groups": refs})
+
+    stiffness = [joint["stiffness"] for spring in springs for joint in spring["joint_settings"]]
+    config = {"springs": springs, "generated_tips": tips,
+              "colliders": [{k: v for k, v in item.items() if k not in ("group", "mask")}
+                            for item in colliders if item["name"] in used],
+              "collider_groups": [{"name": name, "colliders": list(ids)} for ids, name in groups.items()]}
+    stats = {"spring_driven_bones": sum(len(spring["joints"]) - 1 for spring in springs),
+             "skipped_non_deforming_physics_bones": skipped,
+             "stiffness_range": [min(stiffness), max(stiffness)] if stiffness else None}
+    return config, stats
+
+
 MORPH_TYPE_LABELS = {"2": "bone", "3": "uv", "4": "extra_uv1", "5": "extra_uv2", "6": "extra_uv3",
                      "7": "extra_uv4", "8": "material", "9": "flip", "10": "impulse"}
 ESSENTIAL_PRESETS = ("aa", "ih", "ou", "ee", "oh", "blink", "blinkLeft", "blinkRight")
@@ -1006,6 +1099,14 @@ def inject_vrm(input_path: Path, output_path: Path, config: dict, *, source_data
     alpha_decisions = normalize_alpha_modes(gltf, chunks, config)
     meta = validate_meta(vrm_config.get("meta"))
     humanoid = build_humanoid(gltf, vrm_config.get("human_bones", {}))
+    source_data = source_data or {}
+    # Springs read the source rest pose, so build them before the T-pose rotation.
+    spring_config = vrm_config.get("spring_bone", {})
+    auto_spring, spring_stats = False, {}
+    if not spring_config.get("springs") and vrm_config.get("auto_spring_bones", True) and "physics_graph" in source_data:
+        spring_config, spring_stats = build_auto_springs(gltf, source_data["physics_graph"],
+                                                         vrm_config.get("human_bones", {}).values())
+        auto_spring = True
     normalize = vrm_config.get("normalize_t_pose", True)
     tpose = normalize_tpose(gltf, humanoid["humanBones"]) if normalize else {}
     ground_shift = ground_model(gltf, humanoid["humanBones"]) if normalize else 0.0
@@ -1020,7 +1121,6 @@ def inject_vrm(input_path: Path, output_path: Path, config: dict, *, source_data
     first_person = build_first_person(gltf)
     if first_person:
         vrm_extension["firstPerson"] = first_person
-    source_data = source_data or {}
     material_binds, unresolved_material_binds, alpha_enabled = material_morph_binds(gltf, source_data.get("material_morphs"))
     uv_binds = uv_morph_binds(gltf, source_data.get("uv_morphs"))
     for name in alpha_enabled:
@@ -1043,12 +1143,8 @@ def inject_vrm(input_path: Path, output_path: Path, config: dict, *, source_data
     required.add("VRMC_vrm")
     gltf["extensionsRequired"] = sorted(required)
 
-    spring_config = vrm_config.get("spring_bone", {})
-    auto_spring = False
-    if not spring_config.get("springs") and vrm_config.get("auto_spring_bones", True) and "spring_bone" in source_data:
-        spring_config = source_data["spring_bone"]
+    if auto_spring:
         append_generated_tips(gltf, spring_config.get("generated_tips", []))
-        auto_spring = True
     spring = build_spring_bone(gltf, spring_config)
     if spring is not None and spring["springs"]:
         extensions["VRMC_springBone"] = spring
@@ -1088,7 +1184,7 @@ def inject_vrm(input_path: Path, output_path: Path, config: dict, *, source_data
         "spring_count": len(spring["springs"]) if spring else 0,
         "spring_collider_count": len(spring["colliders"]) if spring else 0,
         "auto_spring_approximation": auto_spring and bool(spring and spring["springs"]),
-        "source_physics": source_data.get("physics", {}),
+        "source_physics": {**source_data.get("physics", {}), **spring_stats},
         "source_morph_types": morph_types,
         "converted_source_morph_types": {MORPH_TYPE_LABELS[k]: v for k, v in converted.items() if k in MORPH_TYPE_LABELS},
         "partial_or_unsupported_group_morphs": source_data.get("partial_or_unsupported_groups", []),

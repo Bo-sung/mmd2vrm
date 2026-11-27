@@ -27,7 +27,7 @@ def _progress(_stage: str, message: str) -> None:
 
 def _run_convert(args: argparse.Namespace) -> dict:
     return convert(ConversionOptions(args.input, args.output, args.config, args.blender,
-                                     args.mmd_tools_path), progress=_progress)
+                                     args.mmd_tools_path, use_cache=not args.no_cache), progress=_progress)
 
 
 def _run_inspect(args: argparse.Namespace) -> dict:
@@ -88,6 +88,8 @@ def build_parser() -> argparse.ArgumentParser:
     convert_parser.add_argument("input", type=Path)
     convert_parser.add_argument("output", type=Path)
     convert_parser.add_argument("--config", type=Path, required=True)
+    convert_parser.add_argument("--no-cache", action="store_true",
+                                help="Always rerun Blender instead of reusing the cached Blender stage")
     convert_parser.set_defaults(handler=_run_convert)
 
     inspect_parser = subparsers.add_parser("inspect", parents=[common],

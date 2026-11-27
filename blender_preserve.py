@@ -89,7 +89,12 @@ def _body_shape(body, scale, inverse):
     return {"capsule": {"offset": offset(center - delta), "tail": offset(center + delta), "radius": radius * local_scale}}
 
 
-def approximate_springs(model, output, armatures, config):
+def physics_graph(model, output, armatures, config):
+    """Everything the VRM stage needs to build springs, independent of the humanoid mapping.
+
+    Springs are assembled later by ``vrm_injector.build_auto_springs`` with the current
+    ``vrm.human_bones``, so remapping bones does not require running Blender again.
+    """
     gltf = _gltf_header(output)
     nodes = gltf["nodes"]
     parents = {child: index for index, node in enumerate(nodes) for child in node.get("children", [])}
@@ -116,9 +121,6 @@ def approximate_springs(model, output, armatures, config):
         matches = set(index for name in imported[original] for index in exported.get(name, []))
         return next(iter(matches)) if len(matches) == 1 else None
 
-    def resolve(body):
-        return resolve_bone(body.bone)
-
     # PMX bones record which bone their tail connects to. At a branch, that bone is the
     # chain's continuation; glTF child order is arbitrary and must not decide it.
     tail_targets = {}
@@ -126,23 +128,8 @@ def approximate_springs(model, output, armatures, config):
         node = resolve_bone(bone_index)
         target = resolve_bone(source_bone.displayConnection)
         if node is not None and target is not None:
-            tail_targets[node] = target
+            tail_targets[str(node)] = target
 
-    fixed = []
-    dynamic = {}
-    rigid_index = {}
-    body_nodes = {}
-    protected = set(config["vrm"]["human_bones"].values())
-    for index, body in enumerate(model.rigids):
-        node = resolve(body)
-        if node is None:
-            continue
-        body_nodes[index] = node
-        if body.mode == 0:
-            fixed.append((index, body, node))
-        elif body.mode in (1, 2) and nodes[node]["name"] not in protected:
-            dynamic.setdefault(node, body)
-            rigid_index.setdefault(node, index)
     # The joint that attaches a body to its parent describes how freely that body swings.
     parent_joint = {}
     for joint in model.joints:
@@ -164,97 +151,31 @@ def approximate_springs(model, output, armatures, config):
             stack.extend(node_children[current])
         return False
 
-    pruned_helpers = [nodes[index]["name"] for index in dynamic if not deforms(index)]
-    dynamic = {index: body for index, body in dynamic.items() if deforms(index)}
-    # Connect each node to the closest dynamic ancestor, preserving the source hierarchy.
-    children = defaultdict(list)
-    roots = []
-    for index in sorted(dynamic):
-        parent = parents.get(index)
-        while parent is not None and parent not in dynamic and nodes[parent].get("name") not in protected:
-            parent = parents.get(parent)
-        if parent not in dynamic:
-            roots.append(index)
-        else:
-            children[parent].append(index)
-
     scale = float(config.get("import", {}).get("scale", .2))
-    colliders = []
-    for index, body, node in fixed:
-        shape = _body_shape(body, scale, world[node].inverted_safe())
-        if shape:
-            colliders.append((body, {"name": f"mmd_body_{index}", "node": nodes[node]["name"], "shape": shape}))
-
-    def continuation_rank(index, child):
-        # Prefer the PMX tail target, then the child best aligned with the bone's own direction.
-        origin = world[index].translation
-        tail = tails.get(nodes[index].get("name"))
-        alignment = 0.0
-        if tail is not None and (tail - origin).length > 1e-6:
-            offset = world[child].translation - origin
-            if offset.length > 1e-6:
-                alignment = (tail - origin).normalized().dot(offset.normalized())
-        return (tail_targets.get(index) != child, -alignment)
-
-    springs, tips = [], []
-    groups = {}
-    used_colliders = set()
-    occupied = set(exported)
-    while roots:
-        root = roots.pop(0)
-        path = [root]
-        while children[path[-1]]:
-            descendants = sorted(children[path[-1]], key=lambda child: continuation_rank(path[-1], child))
-            path.append(descendants[0])
-            roots.extend(descendants[1:])
-        names = [nodes[index]["name"] for index in path]
-        if any(len(exported[name]) != 1 for name in names):
+    dynamic, colliders = {}, []
+    for index, body in enumerate(model.rigids):
+        node = resolve_bone(body.bone)
+        if node is None:
             continue
-        leaf = path[-1]
-        position = world[leaf].translation
-        tip = tails.get(names[-1])
-        if tip is None or (tip - position).length < .001:
-            direction = (position - world[parents[leaf]].translation) if leaf in parents else Vector((0, -1, 0))
-            tip = position + (direction.normalized() if direction.length > .001 else Vector((0, -1, 0))) * .035
-        tip_name = f"__MMD2VRM_SpringTip_{leaf}"
-        while tip_name in occupied:
-            tip_name += "_"
-        occupied.add(tip_name)
-        tips.append({"name": tip_name, "parent": names[-1], "translation": list(world[leaf].inverted_safe() @ tip)})
-        settings = []
-        for index in path:
-            body = dynamic[index]
+        mask = {"group": body.collision_group_number, "mask": body.collision_group_mask}
+        if body.mode == 0:
+            shape = _body_shape(body, scale, world[node].inverted_safe())
+            if shape:
+                colliders.append({"name": f"mmd_body_{index}", "node": nodes[node]["name"], "shape": shape, **mask})
+        elif body.mode in (1, 2) and str(node) not in dynamic:
             damping = body.rotation_attenuation if math.isfinite(body.rotation_attenuation) else .5
             radius = body.size[0] if body.type in (0, 2) else min(body.size)
             radius = abs(radius) * scale if math.isfinite(radius) else .01
-            settings.append({"stiffness": _joint_stiffness(parent_joint.get(rigid_index[index])),
+            name = nodes[node]["name"]
+            dynamic[str(node)] = {
+                "name": name, "deforms": deforms(node), **mask,
+                "tail": list(tails[name]) if name in tails else None,
+                "settings": {"stiffness": _joint_stiffness(parent_joint.get(index)),
                              "dragForce": min(.75, .25 + max(0, damping) * .45),
                              "gravityPower": _gravity_power(body), "gravityDir": [0, -1, 0],
-                             "hitRadius": max(.001, min(.035, radius * .5))})
-        # A chain shares a collision group. Use only collisions allowed by every source body in it.
-        def permits(a, b):
-            return 0 <= b.collision_group_number <= 15 and bool(a.collision_group_mask & (1 << b.collision_group_number))
-
-        allowed = tuple(item["name"] for body, item in colliders
-                        if all(permits(dynamic[index], body) and permits(body, dynamic[index]) for index in path))
-        group_refs = []
-        if allowed:
-            groups.setdefault(allowed, f"mmd_collision_{len(groups)}")
-            group_refs.append(groups[allowed])
-            used_colliders.update(allowed)
-        springs.append({"name": names[0], "joints": names + [tip_name], "joint_settings": settings,
-                        "collider_groups": group_refs})
-
-    stiffness = [joint["stiffness"] for spring in springs for joint in spring["joint_settings"]]
-    return {"springs": springs, "generated_tips": tips,
-            "colliders": [item for _, item in colliders if item["name"] in used_colliders],
-            "collider_groups": [{"name": name, "colliders": list(ids)} for ids, name in groups.items()]}, {
-        "rigid_bodies": len(model.rigids),
-        "rigid_body_joints": len(model.joints),
-        "spring_driven_bones": sum(len(item["joints"]) - 1 for item in springs),
-        "skipped_non_deforming_physics_bones": len(pruned_helpers),
-        "stiffness_range": [min(stiffness), max(stiffness)] if stiffness else None,
-    }
+                             "hitRadius": max(.001, min(.035, radius * .5))},
+            }
+    return {"dynamic": dynamic, "colliders": colliders, "tail_targets": tail_targets}
 
 
 def _finite(values):
@@ -490,7 +411,5 @@ def write_source_data(addon, source, output, config, armatures, baked_bone_morph
               "missing_textures": missing_textures(model, source),
               "morph_types": dict(morph_types), "physics": {"rigid_bodies": len(model.rigids),
                                                              "rigid_body_joints": len(model.joints)}}
-    vrm = config["vrm"]
-    if vrm.get("auto_spring_bones", True) and not vrm.get("spring_bone", {}).get("springs"):
-        record["spring_bone"], record["physics"] = approximate_springs(model, output, armatures, config)
+    record["physics_graph"] = physics_graph(model, output, armatures, config)
     Path(output).with_suffix(".mmd-data.json").write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")

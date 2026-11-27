@@ -6,9 +6,13 @@ or :func:`inspect_model` from Python, or use ``mmd2vrm.py`` as a subprocess.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import shutil
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -31,6 +35,7 @@ class ConversionOptions:
     blender_path: Path = DEFAULT_BLENDER
     mmd_tools_path: Path | None = None
     log_path: Path | None = None  # send Blender output here instead of the console
+    use_cache: bool = True  # reuse the Blender stage when only VRM-stage settings changed
 
 
 def load_config(source: dict | Path | str) -> dict:
@@ -108,6 +113,52 @@ def _blender_stage(mode: str, source: Path, target: Path, config: dict,
         raise ConversionError(f"Blender completed without creating {target.name}")
 
 
+# Config that changes what Blender exports. Everything else (bone mapping, metadata,
+# materials, expressions while all morphs are kept, springs) is applied in the VRM
+# stage, so editing it reuses the cached Blender output.
+def _blender_stage_key(source: Path, config: dict, blender: Path, addon: Path | None) -> str:
+    vrm = config.get("vrm", {})
+    preserve = vrm.get("preserve_all_morphs", True)
+    stat = source.stat()
+    code = hashlib.sha256()
+    for name in ("blender_import_export.py", "blender_preserve.py"):
+        code.update(Path(__file__).with_name(name).read_bytes())
+    payload = {
+        "source": str(source), "size": stat.st_size, "mtime": stat.st_mtime_ns,
+        "import": config.get("import"), "rig": config.get("rig"),
+        "bake_bone_morphs": vrm.get("bake_bone_morphs", True), "preserve_all_morphs": preserve,
+        "expressions": None if preserve else vrm.get("expressions"),
+        "blender": str(blender), "addon": str(addon) if addon else None, "code": code.hexdigest(),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def cache_root() -> Path:
+    base = os.environ.get("LOCALAPPDATA") or os.path.join(Path.home(), ".cache")
+    return Path(base) / "mmd2vrm" / "cache"
+
+
+def _cached_blender_stage(source: Path, config: dict, blender: Path, addon: Path | None, use_cache: bool,
+                          progress: ProgressCallback | None, log_path: Path | None) -> tuple[Path, bool, float]:
+    """Run the Blender stage, or reuse its last output for this model when nothing it depends on changed."""
+    folder = cache_root() / hashlib.sha1(str(source).lower().encode("utf-8")).hexdigest()[:16]
+    intermediate = folder / "intermediate.glb"
+    data = intermediate.with_suffix(".mmd-data.json")
+    key_file = folder / "key.txt"
+    key = _blender_stage_key(source, config, blender, addon)
+    fresh = intermediate.is_file() and data.is_file() and key_file.is_file()
+    if use_cache and fresh and key_file.read_text(encoding="utf-8") == key:
+        if progress:
+            progress("blender", f"Reusing the cached Blender stage for {source.name}")
+        return intermediate, True, 0.0
+    shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir(parents=True, exist_ok=True)
+    started = time.time()
+    _blender_stage("convert", source, intermediate, config, blender, addon, progress, log_path)
+    key_file.write_text(key, encoding="utf-8")
+    return intermediate, False, round(time.time() - started, 1)
+
+
 def convert(options: ConversionOptions, progress: ProgressCallback | None = None) -> dict:
     """Convert one PMX/PMD file and return the generated conversion report."""
     source, blender, addon = _validated_paths(options.input_path, options.blender_path, options.mmd_tools_path)
@@ -117,16 +168,18 @@ def convert(options: ConversionOptions, progress: ProgressCallback | None = None
     if source == output:
         raise ConversionError("Output path must differ from the input model")
     output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="mmd2vrm-") as work_dir:
-        intermediate = Path(work_dir) / "intermediate.glb"
-        _blender_stage("convert", source, intermediate, config, blender, addon, progress, options.log_path)
-        if progress:
-            progress("vrm", f"Building VRM: {output.name}")
-        try:
-            source_data = json.loads(intermediate.with_suffix(".mmd-data.json").read_text(encoding="utf-8"))
-            report = inject_vrm(intermediate, output, config, source_data=source_data)
-        except Exception as exc:
-            raise ConversionError(f"VRM packaging failed: {exc}") from exc
+    intermediate, cached, blender_seconds = _cached_blender_stage(
+        source, config, blender, addon, options.use_cache, progress, options.log_path)
+    if progress:
+        progress("vrm", f"Building VRM: {output.name}")
+    started = time.time()
+    try:
+        source_data = json.loads(intermediate.with_suffix(".mmd-data.json").read_text(encoding="utf-8"))
+        report = inject_vrm(intermediate, output, config, source_data=source_data)
+    except Exception as exc:
+        raise ConversionError(f"VRM packaging failed: {exc}") from exc
+    report["blender_stage"] = {"cached": cached, "seconds": blender_seconds,
+                               "vrm_stage_seconds": round(time.time() - started, 1)}
     report_path = output.with_suffix(".report.json")
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if progress:

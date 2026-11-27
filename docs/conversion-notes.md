@@ -84,8 +84,14 @@ only in the bone positions.
   moves part of an eye texture cannot be represented and is reported as
   unsupported.
 
-## Springs (`approximate_springs`)
+## Springs (`physics_graph`, `build_auto_springs`)
 
+- **Split between the stages.** Blender extracts a physics graph that does not
+  depend on the bone mapping: bodies, joint parameters, tails, tail links, and
+  colliders. The VRM stage assembles the chains with the current humanoid
+  mapping, because chains may not cross humanoid bones. Remapping a bone
+  therefore reuses the cached Blender stage, and the output is identical to
+  building the chains inside Blender (checked spring by spring on OuroKronii).
 - Dynamic rigid bodies (mode 1 and 2) become chain joints. Bone-following
   bodies (mode 0) become colliders.
 - **Branches.** At a bone with several dynamic children, the chain continues into
