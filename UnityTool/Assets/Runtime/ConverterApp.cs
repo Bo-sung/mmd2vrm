@@ -10,7 +10,7 @@ using Newtonsoft.Json.Linq;
 using UniVRM10;
 using UnityEngine;
 
-public sealed class ConverterApp : MonoBehaviour
+public sealed partial class ConverterApp : MonoBehaviour
 {
     private string python = "python";
     private string blender = @"C:\Program Files\Blender Foundation\Blender 5.2\blender.exe";
@@ -116,6 +116,7 @@ public sealed class ConverterApp : MonoBehaviour
         light.transform.rotation = Quaternion.Euler(30, 155, 0);
         RestoreResults();
         if (File.Exists(CleanPath(source))) selectedModel = Path.GetFullPath(CleanPath(source));
+        InitLayout();
         var arguments = Environment.GetCommandLineArgs();
         int previewArgument = Array.IndexOf(arguments, "-mmd2vrm-preview");
         if (previewArgument >= 0 && previewArgument + 1 < arguments.Length)
@@ -144,6 +145,8 @@ public sealed class ConverterApp : MonoBehaviour
             model.transform.rotation = modelRestRotation * Quaternion.Euler(0, Mathf.Sin(time * 2.5f) * 22f, 0);
         }
         picker.Poll(message => status = message);
+        HandleDroppedFiles();
+        PollEnvironmentCheck();
         var saveConfigPath = picker.Take("save-config");
         if (saveConfigPath != null) RunUi(() => SaveConfig(saveConfigPath));
         DrainWorkerOutput();
@@ -180,6 +183,7 @@ public sealed class ConverterApp : MonoBehaviour
                 continue;
             if (line.StartsWith(errorPrefix, StringComparison.Ordinal))
                 workerError = line.Substring(errorPrefix.Length).Trim();
+            if (line.StartsWith("[mmd2vrm]", StringComparison.Ordinal)) lastProgressLine = line.Substring(9).Trim();
             log += line + "\n";
             if (log.Length > 16000)
             {
@@ -208,122 +212,7 @@ public sealed class ConverterApp : MonoBehaviour
         if (view != null) { viewCamera.targetTexture = null; view.Release(); Destroy(view); }
         if (rigOverlay != null) Destroy(rigOverlay);
         poseHandler?.Dispose();
-    }
-
-    private void OnGUI()
-    {
-        if (viewCamera == null) return;
-        GUI.skin.font = font;
-        pathInputStyle ??= new GUIStyle(GUI.skin.textField) { wordWrap = true };
-        float scale = Mathf.Min(1.25f, Screen.width / 1080f, Screen.height / 650f);
-        GUI.matrix = Matrix4x4.Scale(new Vector3(scale, scale, 1));
-        float width = Screen.width / scale, height = Screen.height / scale;
-        Fill(new Rect(0, 0, width, height), new Color32(25, 31, 43, 255));
-        GUI.Label(new Rect(20, 14, width - 40, 28), "MMD2VRM  /  변환 작업대", new GUIStyle(GUI.skin.label) { fontSize = 20 });
-        GUI.Label(new Rect(20, 46, width - 40, 27), status);
-
-        float sidebar = Mathf.Clamp(width * .39f, 390, 560);
-        formWidth = sidebar - 26;
-        tab = GUI.Toolbar(new Rect(20, 82, sidebar, 27), tab, new[] { "변환", "본 매핑", "재질", "설정 JSON", "결과" });
-        bool showConversionActions = tab == 0;
-        float formBottom = height - (showConversionActions ? 100 : 20);
-        GUILayout.BeginArea(new Rect(20, 116, sidebar, formBottom - 116));
-        scroll = GUILayout.BeginScrollView(scroll);
-        if (tab == 0) DrawConversion();
-        else if (tab == 1) DrawMappings();
-        else if (tab == 2) DrawMaterials();
-        else if (tab == 3) DrawJson();
-        else DrawResults();
-        GUILayout.EndScrollView();
-        GUILayout.EndArea();
-        if (showConversionActions)
-            DrawConversionActions(new Rect(20, formBottom + 8, formWidth, 80));
-
-        float previewX = 38 + sidebar;
-        float right = width - previewX - 20;
-        float pathWidth = right - 159;
-        float pathHeight = PathInputHeight(vrmPath, pathWidth);
-        float previewTop = 125 + pathHeight + (previewExpressions.Length > 0 ? 30 : 0);
-        var rect = new Rect(previewX, previewTop, right, Mathf.Max(130, height - previewTop - 152));
-        GUILayout.BeginArea(new Rect(previewX, 82, right, previewTop - 86));
-        GUILayout.BeginHorizontal();
-        var selectedVrm = picker.Take("vrm-preview");
-        if (selectedVrm != null)
-        {
-            GUI.FocusControl(null);
-            vrmPath = selectedVrm;
-            if (!loading) LoadPreview(vrmPath);
-        }
-        vrmPath = DrawPathInput(vrmPath, pathWidth, pathHeight);
-        using (new GuiDisabled(loading || worker != null || picker.IsOpen))
-            if (GUILayout.Button("찾기", GUILayout.Width(54)))
-                RunUi(() => picker.Open("vrm-preview", "VRM 파일 열기", "*.vrm", vrmPath));
-        using (new GuiDisabled(loading || worker != null || !File.Exists(CleanPath(vrmPath))))
-            if (GUILayout.Button("VRM 열기", GUILayout.Width(85))) LoadPreview(CleanPath(vrmPath));
-        GUILayout.EndHorizontal();
-        GUILayout.BeginHorizontal();
-        showMesh = GUILayout.Toggle(showMesh, "모델", GUILayout.Width(70));
-        showRig = GUILayout.Toggle(showRig, "본", GUILayout.Width(58));
-        using (new GuiDisabled(model == null))
-        {
-            bool nextSway = GUILayout.Toggle(swayPreview, "흔들림 확인", GUILayout.Width(100));
-            if (nextSway != swayPreview)
-            {
-                swayPreview = nextSway;
-                if (!swayPreview && model != null) model.transform.rotation = modelRestRotation;
-            }
-        }
-        GUILayout.FlexibleSpace();
-        if (GUILayout.Button("시점 초기화", GUILayout.Width(105))) { yaw = 180; pitch = 8; zoom = 1; }
-        GUILayout.EndHorizontal();
-        if (previewExpressions.Length > 0) DrawExpressionPreview(right);
-        GUILayout.EndArea();
-        DrawPreview(rect);
-
-        GUILayout.BeginArea(new Rect(previewX, rect.yMax + 8, right, height - rect.yMax - 20));
-        if (poseHandler != null)
-        {
-            GUILayout.BeginHorizontal();
-            GUILayout.Label("자세 테스트", GUILayout.Width(78));
-            int nextPose = GUILayout.Toolbar(poseIndex, poseLabels, GUILayout.Width(Mathf.Min(420, right - 190)));
-            float nextAmount = GUILayout.HorizontalSlider(poseAmount, 0, 1, GUILayout.Width(90));
-            if (nextPose != poseIndex || !Mathf.Approximately(nextAmount, poseAmount))
-            {
-                poseIndex = nextPose;
-                poseAmount = nextAmount;
-                ApplyTestPose();
-            }
-            GUILayout.EndHorizontal();
-        }
-        GUILayout.Label($"스키닝 본 {bones.Count}개" + (selectedBone != null ? $"  ·  {selectedBone.name}" : "") +
-                        (poseHandler != null ? "  ·  자세를 적용했을 때 따라오지 않는 메시는 본 매핑을 확인하세요." : ""));
-        boneScroll = GUILayout.BeginScrollView(boneScroll);
-        foreach (var bone in bones)
-        {
-            roles.TryGetValue(bone, out var role);
-            if (GUILayout.Button($"{role ?? "—"}   {bone.name}   ←   {bone.parent?.name}", GUILayout.Width(right - 28))) selectedBone = bone;
-        }
-        GUILayout.EndScrollView();
-        GUILayout.EndArea();
-    }
-
-    private void DrawExpressionPreview(float width)
-    {
-        GUILayout.BeginHorizontal();
-        GUILayout.Label("표정", GUILayout.Width(37));
-        if (GUILayout.Button("‹", GUILayout.Width(29))) SelectExpression(-1);
-        if (GUILayout.Button("›", GUILayout.Width(29))) SelectExpression(1);
-        var expression = previewExpressions[expressionIndex];
-        GUILayout.Label($"{expression.Name}  ({expressionIndex + 1}/{previewExpressions.Length})",
-            GUILayout.Width(Mathf.Max(70, width - 247)));
-        float next = GUILayout.HorizontalSlider(expressionWeight, 0, 1, GUILayout.Width(80));
-        if (GUILayout.Button("초기화", GUILayout.Width(56))) next = 0;
-        if (!Mathf.Approximately(next, expressionWeight))
-        {
-            expressionWeight = next;
-            model.Runtime.Expression.SetWeight(expression, expressionWeight);
-        }
-        GUILayout.EndHorizontal();
+        WindowFileDrop.Uninstall();
     }
 
     private void SelectExpression(int offset)
@@ -331,147 +220,6 @@ public sealed class ConverterApp : MonoBehaviour
         model.Runtime.Expression.SetWeight(previewExpressions[expressionIndex], 0);
         expressionWeight = 0;
         expressionIndex = (expressionIndex + offset + previewExpressions.Length) % previewExpressions.Length;
-    }
-
-    private void DrawConversion()
-    {
-        Field("원본 PMX / PMD", ref source, "*.pmx;*.pmd");
-        if (File.Exists(CleanPath(source)))
-        {
-            string resolved = Path.GetFullPath(CleanPath(source));
-            if (!string.Equals(selectedModel, resolved, StringComparison.OrdinalIgnoreCase))
-                RunUi(() => SetSourceModel(resolved));
-        }
-        Field("변환 설정 JSON", ref configPath, "*.json", onPicked: LoadConfig);
-        GUILayout.BeginHorizontal();
-        float actionWidth = (formWidth - 12) / 3;
-        if (GUILayout.Button("설정 불러오기", GUILayout.Width(actionWidth))) RunConversionUi(LoadConfigFromForm);
-        if (GUILayout.Button("예제 열기", GUILayout.Width(actionWidth))) RunUi(() =>
-        {
-            var example = ParseConfig(File.ReadAllText(Path.Combine(Path.GetDirectoryName(cli), "config.example.json")));
-            configPath = "";
-            SetConfig(example, "");
-            status = "예제 설정을 열었습니다. 모델에 맞게 수정하세요.";
-        });
-        if (GUILayout.Button("설정 저장", GUILayout.Width(actionWidth))) RunUi(() =>
-        {
-            RequireCurrentConfig();
-            var suggested = CleanPath(configPath);
-            if (suggested.Length == 0 && File.Exists(CleanPath(source)))
-                suggested = Path.ChangeExtension(CleanPath(source), ".config.json");
-            picker.Open("save-config", "변환 설정 저장", "*.json", suggested, save: true);
-        });
-        GUILayout.EndHorizontal();
-        if (HasCurrentConfig())
-            GUILayout.Label(loadedConfigPath.Length == 0 ? "현재 설정: 저장 전" : "현재 설정: " + Path.GetFileName(loadedConfigPath),
-                new GUIStyle(GUI.skin.label) { wordWrap = true }, GUILayout.Width(formWidth));
-        if (HasCurrentConfig())
-        {
-            GUILayout.Label("원본 작성자 (필수, 여러 명이면 ; 로 구분)");
-            string entered = GUILayout.TextField(authorInput, GUILayout.Width(formWidth));
-            if (entered != authorInput)
-            {
-                authorInput = entered;
-                config["vrm"]["meta"]["authors"] = new JArray(entered.Split(';').Select(name => name.Trim()).Where(name => name.Length > 0));
-                conversionFeedback = "";
-            }
-            var settings = (JObject)config["vrm"];
-            bool preserve = (bool?)settings["preserve_all_morphs"] ?? true;
-            bool nextPreserve = GUILayout.Toggle(preserve, "정점 모프 보존 및 VRM 표정 자동 연결");
-            if (nextPreserve != preserve) settings["preserve_all_morphs"] = nextPreserve;
-            bool autoSpring = (bool?)settings["auto_spring_bones"] ?? true;
-            bool nextSpring = GUILayout.Toggle(autoSpring, "MMD 물리를 Spring Bone으로 근사");
-            if (nextSpring != autoSpring) settings["auto_spring_bones"] = nextSpring;
-        }
-        if (File.Exists(CleanPath(source)) && !File.Exists(Path.ChangeExtension(CleanPath(source), ".config.json")))
-            using (new GuiDisabled(worker != null || picker.IsOpen))
-                if (GUILayout.Button("설정 초안 만들기", GUILayout.Width(formWidth))) RunUi(Inspect);
-        Field("출력 VRM", ref output, "*.vrm", save: true);
-        GUILayout.Label("변환 보고서는 VRM과 같은 폴더에 저장됩니다.",
-            new GUIStyle(GUI.skin.label) { wordWrap = true }, GUILayout.Width(formWidth));
-        Field("Python 실행 파일", ref python, "*.exe");
-        Field("Blender 실행 파일", ref blender, "*.exe");
-        Field("MMD Tools 폴더 (선택)", ref addon, folder: true);
-        string expectedInventory = ExpectedInventoryPath(source);
-        if (expectedInventory != null)
-        {
-            GUILayout.Label("조사 결과 저장 위치");
-            GUILayout.Label(expectedInventory, new GUIStyle(GUI.skin.label) { wordWrap = true }, GUILayout.Width(formWidth));
-        }
-        using (new GuiDisabled(worker != null || loading))
-            if (expectedInventory != null && File.Exists(expectedInventory))
-                if (GUILayout.Button("저장된 조사 결과 열기")) RunUi(() => OpenSavedInventory(source));
-        GUILayout.Space(10);
-        GUILayout.Label("작업 로그");
-        if (repeatedSamplerWarnings > 1)
-            GUILayout.Label($"Blender 텍스처 샘플러 경고 로그 {repeatedSamplerWarnings}줄을 한 번만 표시합니다.",
-                new GUIStyle(GUI.skin.label) { wordWrap = true }, GUILayout.Width(formWidth));
-        GUILayout.TextArea(log, GUILayout.Width(formWidth), GUILayout.MinHeight(150));
-    }
-
-    private void DrawConversionActions(Rect area)
-    {
-        float inspectWidth = area.width * .42f;
-        using (new GuiDisabled(worker != null || loading || picker.IsOpen))
-        {
-            if (GUI.Button(new Rect(area.x, area.y, inspectWidth, 35), "모델 조사")) RunUi(Inspect);
-            if (GUI.Button(new Rect(area.x + inspectWidth + 6, area.y, area.width - inspectWidth - 6, 35), "VRM 변환"))
-                RunConversionUi(BeginConversion);
-        }
-        var hint = conversionFeedback.Length > 0 ? conversionFeedback : ConversionHint();
-        GUI.Label(new Rect(area.x, area.y + 40, area.width, area.height - 40), hint,
-            new GUIStyle(GUI.skin.label) { wordWrap = true, alignment = TextAnchor.UpperLeft });
-    }
-
-    private void DrawMappings()
-    {
-        if (!HasCurrentConfig()) { GUILayout.Label("변환 탭에서 설정을 불러오세요."); return; }
-        var map = GetObject(GetObject(config, "vrm"), "human_bones");
-        var info = CurrentBoneInfo();
-        using (new GuiDisabled(worker != null || info == null || picker.IsOpen))
-            if (GUILayout.Button("자동 매핑으로 다시 채우기 (메타 · 재질 설정은 유지)", GUILayout.Width(formWidth)))
-                RunUi(FillAutomaticMapping);
-        if (info == null)
-            GUILayout.Label("모델을 조사하면 매핑 검증과 본 가중치가 표시됩니다.", Wrapped(), GUILayout.Width(formWidth));
-        else
-        {
-            int problems = map.Properties().Count(p => info.Check((string)p.Value, map).level > 0);
-            Status(problems == 0 ? "모든 매핑이 메시를 변형하는 본을 가리킵니다." : $"확인이 필요한 매핑 {problems}개",
-                problems == 0 ? 0 : 1);
-        }
-        GUILayout.Label("휴머노이드 역할 → 원본 본 이름");
-        foreach (HumanBodyBones role in Enum.GetValues(typeof(HumanBodyBones)))
-        {
-            if (role == HumanBodyBones.LastBone) continue;
-            var name = RoleName(role);
-            var value = (string)map[name] ?? "";
-            string next = value;
-            Field(name, ref next);
-            if (value != next)
-            {
-                if (next.Length == 0) map.Remove(name); else map[name] = next;
-                conversionFeedback = "";
-            }
-            if (info != null && next.Length > 0)
-            {
-                var (level, message) = info.Check(next, map);
-                if (level > 0) Status(message, level);
-            }
-        }
-        GUILayout.Space(8);
-        GUILayout.Label("원본 본 검색 · 가중치 0인 본은 흐리게 표시됩니다");
-        filter = GUILayout.TextField(filter, GUILayout.Width(formWidth));
-        if (info == null) return;
-        var previous = GUI.color;
-        foreach (var name in info.Names.Where(n => n.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0).Take(80))
-        {
-            float weight = info.Weight[name];
-            GUI.color = weight > 0 ? previous : new Color(previous.r, previous.g, previous.b, .45f);
-            string label = $"{name}   ·   가중치 {weight:F0}   ·   부모 {info.ParentOf(name) ?? "없음"}";
-            if (GUILayout.Button(label, GUILayout.Width(formWidth))) GUIUtility.systemCopyBuffer = name;
-        }
-        GUI.color = previous;
-        GUILayout.Label("본 이름을 클릭하면 복사됩니다.");
     }
 
     private BoneInfo cachedBoneInfo;
@@ -578,7 +326,7 @@ public sealed class ConverterApp : MonoBehaviour
     private void DrawMaterials()
     {
         var modelInventory = CurrentInventory();
-        if (modelInventory != null && GUILayout.Button("조사 결과 파일 보기", GUILayout.Width(formWidth))) tab = 4;
+        if (modelInventory != null && GUILayout.Button("조사 결과 파일 보기", GUILayout.Width(formWidth))) tab = 3;
         if (!HasCurrentConfig() || modelInventory == null)
         {
             GUILayout.Label("설정을 불러오고 원본 모델을 조사하세요.");
@@ -803,7 +551,9 @@ public sealed class ConverterApp : MonoBehaviour
         inventorySource = input;
         PlayerPrefs.SetString("latest-inventory", path);
         PlayerPrefs.Save();
-        if (showResults) tab = 4;
+        if (showResults) tab = 0;
+        RefreshSkeleton();
+        RefreshLibraryEntry(input);
     }
 
     private void ConvertModel()
@@ -817,18 +567,21 @@ public sealed class ConverterApp : MonoBehaviour
         if (review != null) throw new InvalidDataException(review);
         temporaryFile = Path.Combine(Path.GetTempPath(), $"mmd2vrm-{Guid.NewGuid():N}.json");
         File.WriteAllText(temporaryFile, config.ToString(), new UTF8Encoding(false));
-        StartWorker(new[] { "convert", input, target, "--config", temporaryFile }, () =>
+        var command = new List<string> { "convert", input, target, "--config", temporaryFile };
+        if (!useCache) command.Add("--no-cache");
+        StartWorker(command.ToArray(), () =>
         {
             if (!File.Exists(target)) throw new IOException("변환된 VRM 파일을 찾지 못했습니다.");
             generatedVrm = target;
             reportPath = Path.ChangeExtension(target, ".report.json");
             int warnings = (CurrentReport()?["warnings"] as JArray)?.Count ?? 0;
             conversionFeedback = "저장 완료 · " + Path.GetFileName(target) +
-                                 (warnings > 0 ? $" · 경고 {warnings}개 (결과 탭에서 확인)" : "");
+                                 (warnings > 0 ? $" · 경고 {warnings}개 (⑤ 결과에서 확인)" : "");
             PlayerPrefs.SetString("latest-vrm", generatedVrm);
             PlayerPrefs.Save();
-            tab = 4;
+            tab = 0;
             vrmPath = target;
+            RefreshLibraryEntry(input);
             LoadPreview(target);
         });
     }
@@ -912,7 +665,7 @@ public sealed class ConverterApp : MonoBehaviour
         var vrm = data["vrm"];
         if (vrm["meta"]["authors"] is not JArray authors || authors.Count == 0 ||
             authors.Any(name => name.Type != JTokenType.String || string.IsNullOrWhiteSpace((string)name)))
-            return "변환 탭의 원본 작성자 칸을 입력하세요.";
+            return "작업 탭 ③ 설정 확인에서 원본 작성자를 입력하세요.";
         if (data["draft_review"] == null) return null;
         var bones = vrm["human_bones"];
         var missing = requiredBones.Where(role => string.IsNullOrWhiteSpace((string)bones[role])).ToArray();
@@ -952,32 +705,6 @@ public sealed class ConverterApp : MonoBehaviour
         if (!target.EndsWith(".vrm", StringComparison.OrdinalIgnoreCase))
             throw new IOException("출력 파일 확장자는 .vrm이어야 합니다.");
         return target;
-    }
-
-    private void DrawResults()
-    {
-        DrawResultFile("모델 조사 · 본 / 모프 / 재질", inventoryPath);
-        if (CurrentInventory() != null)
-        {
-            int materials = (inventory["materials"] as JArray)?.Count ?? 0;
-            int morphs = (inventory["morphs"] as JArray)?.Count ?? 0;
-            GUILayout.Label($"재질 {materials}개 · 모프 {morphs}개");
-            GUILayout.BeginHorizontal();
-            if (GUILayout.Button("재질 편집")) tab = 2;
-            if (GUILayout.Button("본 매핑")) tab = 1;
-            GUILayout.EndHorizontal();
-        }
-        GUILayout.Space(10);
-        string modelConfig = File.Exists(CleanPath(source)) ? Path.ChangeExtension(Path.GetFullPath(CleanPath(source)), ".config.json") : null;
-        DrawResultFile("변환 설정 파일", HasCurrentConfig() && loadedConfigPath.Length > 0
-            ? loadedConfigPath : File.Exists(modelConfig) ? modelConfig : null);
-        if (HasCurrentConfig() && config["draft_review"] != null)
-            if (GUILayout.Button("설정 검토 및 작성자 입력", GUILayout.Width(formWidth))) tab = 0;
-        GUILayout.Space(14);
-        DrawResultFile("변환된 VRM", generatedVrm, preview: true);
-        GUILayout.Space(14);
-        DrawResultFile("변환 보고서", reportPath);
-        DrawReportSummary();
     }
 
     private JObject cachedReport;
@@ -1101,7 +828,7 @@ public sealed class ConverterApp : MonoBehaviour
             vrmPath = lastVrm;
             reportPath = Path.ChangeExtension(lastVrm, ".report.json");
         }
-        if (inventoryPath != null || generatedVrm != null) tab = 4;
+        tab = 0;
     }
 
     private void StartWorker(string[] command, Action success)
@@ -1128,6 +855,8 @@ public sealed class ConverterApp : MonoBehaviour
         workerConverts = command[0] == "convert";
         onSuccess = success;
         log = "";
+        lastProgressLine = "";
+        workerStarted = Time.realtimeSinceStartup;
         workerError = null;
         repeatedSamplerWarnings = 0;
         status = command[0] == "inspect" ? "원본 모델 조사 중…" : "VRM 변환 중…";
@@ -1154,13 +883,11 @@ public sealed class ConverterApp : MonoBehaviour
             var newExpressions = candidate.Runtime.Expression.ExpressionKeys
                 .OrderBy(key => key.Preset == ExpressionPreset.custom)
                 .ThenBy(key => key.Name, StringComparer.OrdinalIgnoreCase).ToArray();
-            Bounds bounds = default;
-            bool first = true;
-            foreach (var renderer in candidate.GetComponentsInChildren<Renderer>())
-            {
-                if (first) { bounds = renderer.bounds; first = false; }
-                else bounds.Encapsulate(renderer.bounds);
-            }
+            // Frame the bones, not renderer bounds: skinned bounds are computed in the bind
+            // pose and can sit far from the T-posed model.
+            var bounds = new Bounds(candidate.transform.position, Vector3.zero);
+            foreach (var bone in newBones) bounds.Encapsulate(bone.position);
+            bounds.Expand(new Vector3(.3f, .35f, .3f));
             if (model != null) { model.gameObject.SetActive(false); Destroy(model.gameObject); }
             model = candidate;
             candidate = null;
@@ -1203,57 +930,6 @@ public sealed class ConverterApp : MonoBehaviour
         }
     }
 
-    private void DrawPreview(Rect rect)
-    {
-        Fill(rect, new Color32(18, 24, 34, 255));
-        if (model == null)
-        {
-            GUI.Label(rect, "변환 결과 또는 기존 VRM을 여기에 표시합니다.", new GUIStyle(GUI.skin.label) { alignment = TextAnchor.MiddleCenter });
-            return;
-        }
-        Event input = Event.current;
-        if (input.type == EventType.MouseDown && input.button == 0 && rect.Contains(input.mousePosition)) orbiting = true;
-        if (input.rawType == EventType.MouseUp) orbiting = false;
-        if (input.type == EventType.MouseDrag && orbiting)
-        {
-            yaw += input.delta.x * .45f;
-            pitch = Mathf.Clamp(pitch - input.delta.y * .45f, -75, 75);
-            input.Use();
-        }
-        if (input.type == EventType.ScrollWheel && rect.Contains(input.mousePosition))
-        {
-            zoom = Mathf.Clamp(zoom * Mathf.Exp(input.delta.y * .07f), .2f, 4f);
-            input.Use();
-        }
-        if (input.type != EventType.Repaint) return;
-        int w = Mathf.Max(1, Mathf.RoundToInt(rect.width * GUI.matrix.m00));
-        int h = Mathf.Max(1, Mathf.RoundToInt(rect.height * GUI.matrix.m11));
-        if (view == null || view.width != w || view.height != h)
-        {
-            if (view != null) { view.Release(); Destroy(view); }
-            view = new RenderTexture(w, h, 24);
-            viewCamera.targetTexture = view;
-        }
-        var rotation = Quaternion.Euler(pitch, yaw, 0);
-        viewCamera.aspect = (float)w / h;
-        float distance = FitDistance(rotation) * zoom;
-        var offset = rotation * Vector3.forward * distance;
-        viewCamera.transform.SetPositionAndRotation(previewBounds.center - offset, rotation);
-        viewCamera.nearClipPlane = Mathf.Max(.001f, distance / 1000f);
-        viewCamera.farClipPlane = distance + Mathf.Max(.1f, previewBounds.size.magnitude * 2);
-        if (showMesh) viewCamera.Render();
-
-        var previous = RenderTexture.active;
-        RenderTexture.active = view;
-        try
-        {
-            if (!showMesh) GL.Clear(true, true, viewCamera.backgroundColor);
-            if (showRig) DrawRigOverlay(w, h);
-        }
-        finally { RenderTexture.active = previous; }
-        GUI.DrawTexture(rect, view);
-    }
-
     private float FitDistance(Quaternion rotation)
     {
         var inverse = Quaternion.Inverse(rotation);
@@ -1271,34 +947,6 @@ public sealed class ConverterApp : MonoBehaviour
             distance = Mathf.Max(distance, framing / .84f - point.z);
         }
         return distance;
-    }
-
-    private void DrawRigOverlay(int width, int height)
-    {
-        if (rigOverlay == null || !rigOverlay.SetPass(0)) return;
-        GL.PushMatrix();
-        GL.LoadPixelMatrix(0, width, 0, height);
-        GL.Begin(GL.QUADS);
-        foreach (var bone in bones)
-        {
-            if (bone.parent == null || bone.parent == model.transform) continue;
-            var parent = viewCamera.WorldToViewportPoint(bone.parent.position);
-            var joint = viewCamera.WorldToViewportPoint(bone.position);
-            if (parent.z <= viewCamera.nearClipPlane || joint.z <= viewCamera.nearClipPlane) continue;
-            var a = new Vector3(parent.x * width, parent.y * height);
-            var b = new Vector3(joint.x * width, joint.y * height);
-            bool selected = bone == selectedBone;
-            var edge = b - a;
-            if (edge.sqrMagnitude < .1f) continue;
-            var perpendicular = new Vector3(-edge.y, edge.x).normalized * (selected ? 1.6f : .7f);
-            GL.Color(selected ? Color.yellow : roles.ContainsKey(bone) ? Color.cyan : new Color(.38f, .54f, .68f, .72f));
-            GL.Vertex(a - perpendicular);
-            GL.Vertex(a + perpendicular);
-            GL.Vertex(b + perpendicular);
-            GL.Vertex(b - perpendicular);
-        }
-        GL.End();
-        GL.PopMatrix();
     }
 
     private JObject CurrentInventory()

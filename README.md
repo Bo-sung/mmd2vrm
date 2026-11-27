@@ -79,7 +79,7 @@ mmd2vrm inspect MODEL.pmx --output MODEL.inventory.json [--draft-output MODEL.co
 
 Imports the model in Blender and writes an inventory JSON:
 
-- `armatures[].bone_details[]`: `name`, `parent`, and `weight` (the summed skin weight; 0 means the bone deforms nothing)
+- `armatures[].bone_details[]`: `name`, `parent`, `weight` (the summed skin weight; 0 means the bone deforms nothing), and `head`/`tail` positions in glTF model space (the desktop app draws the skeleton from these before any conversion)
 - `morphs[]`: shape key names
 - `materials[]`: names and MMD material settings
 
@@ -105,6 +105,17 @@ mmd2vrm convert MODEL.pmx OUT.vrm --config MODEL.config.json
 
 Writes `OUT.vrm` and `OUT.report.json`, and prints one
 `[mmd2vrm] WARNING [code] ...` line per report warning.
+
+**Fast re-conversion.** The Blender stage (10–40 s) is cached per source model
+in `%LOCALAPPDATA%\mmd2vrm\cache`. It is reused only when all of these are
+unchanged: the source file, `import`, `rig`, `vrm.bake_bone_morphs`,
+`vrm.preserve_all_morphs` (and `vrm.expressions` while that is `false`), the
+Blender and MMD Tools paths, and the Blender-stage scripts. Everything else
+runs in the VRM stage, including the bone mapping, metadata, material
+overrides, T-pose, and springs, so such edits convert in about a second.
+`--no-cache` forces a fresh Blender run, for example after editing the model's
+textures in place. The report's `blender_stage` says whether the cache was
+used.
 
 ### `batch` — convert a whole folder and check every result
 
@@ -270,6 +281,7 @@ case. You can delete the section once the config has been reviewed.
 | Key | Meaning |
 |---|---|
 | `warnings` | `[{ code, message, items }]`, the things to act on (table below) |
+| `blender_stage` | `cached` (the Blender stage was reused), `seconds`, `vrm_stage_seconds` |
 | `humanoid_bones` | Mapped VRM bones |
 | `humanoid_bones_without_deformation` | Mapped bones whose segment moves no vertex |
 | `t_pose_adjustments_deg` | Degrees each bone was rotated to reach the T-pose |
@@ -306,8 +318,8 @@ The conversion has three stages:
    3. Bake bone morphs into shape keys.
    4. Convert MMD materials to Principled BSDF.
    5. Export an intermediate GLB.
-   6. Read the PMX again (`blender_preserve.py`) to extract rigid bodies, joints, group/material/UV morphs, morph sides, and missing textures into `intermediate.mmd-data.json`.
-2. **VRM stage** (`vrm_injector.py`, plain Python): rewrite the GLB's JSON chunk and keep the binary chunk byte for byte.
+   6. Read the PMX again (`blender_preserve.py`) and write to `intermediate.mmd-data.json`: the physics graph (rigid bodies, joints, tail links, colliders), group/material/UV morphs, morph sides, and missing textures. None of this depends on the bone mapping.
+2. **VRM stage** (`vrm_injector.py`, plain Python): build the humanoid, springs (`build_auto_springs`, using the current mapping), expressions, and materials. It rewrites the GLB's JSON chunk and keeps the binary chunk byte for byte. Stage 1's output is cached (see [`convert`](#convert--build-the-vrm)).
 3. **Report**: write `OUT.report.json` beside the VRM.
 
 What the VRM stage decides, and from what data:
@@ -337,22 +349,41 @@ The app bundles the CLI scripts in `MMD2VRM_Data/StreamingAssets/CLI` and runs
 them with the configured Python and Blender. Rebuild it after changing any
 Python file (see below).
 
+The window has three columns: **model list | work panel | preview**.
+
+**Model list (left)**
+
+- Click **폴더** and pick the folder that holds your models. Every PMX/PMD below it is listed under its top folder.
+- A coloured dot shows each model's state: grey = not inspected, blue = inspected, green = converted, yellow = converted with warnings.
+- Folders whose name starts with `_` (such as `_vrm_batch`) and folders named `zips` are skipped.
+- Clicking a model fills in its PMX, the `Model.config.json` beside it, and the output path. It also opens the model's VRM if one exists.
+- You can drag a PMX/PMD, VRM, config JSON, or folder from Explorer onto the window.
+- **◀** folds the list away.
+
+**Work panel (middle)** has four tabs:
+
 | Tab | Purpose |
 |---|---|
-| **변환** (Convert) | Pick the PMX and config. **모델 조사** runs inspect and creates a draft if none exists. Enter authors, then **VRM 변환**. **설정 저장** saves the in-memory config |
-| **본 매핑** (Bone mapping) | One field per humanoid bone, checked against the inventory. A bone that moves no vertices gets a yellow note (with a hint such as its weighted `D` twin), and a bone missing from the inventory gets a red one. The top line counts the mappings to check. The bone search shows weight and parent and dims unweighted bones. **자동 매핑으로 다시 채우기** replaces only `human_bones` and the draft's hierarchy fixes |
-| **재질** (Materials) | Alpha override per material. After a conversion each material shows what "자동" (automatic) chose and why |
-| **설정 JSON** | Raw config editor (**편집 내용 적용** to apply) |
-| **결과** (Results) | Paths of the inventory, config, VRM, and report; a report summary; and the warnings with suggested fixes |
+| **작업** (Work) | Five numbered steps: ① source model; ② **모델 조사** (inspect; creates a draft if there is none); ③ settings (authors, mapping status, main switches, load/save/example); ④ **VRM 변환** (convert), with the output path and the **빠른 재변환** (fast re-conversion) switch; ⑤ result summary, warnings, timing, and shortcuts. Each step is marked 대기 (waiting), 진행할 차례 (next), 완료 (done), or 확인 필요 (check). **환경 설정** at the bottom checks Python, Pillow, and Blender, and opens by itself when something is missing |
+| **본 매핑** (Bone mapping) | Humanoid bones in folding groups (torso, eyes, arms, legs, fingers), each with a mapped/total count. Each row has the bone name, a status dot (green: fine; yellow: moves no vertices; red: missing or required), and **◎**, which highlights that bone in the preview. **문제 있는 칸만 보기** shows only the rows that need attention. **자동 매핑으로 다시 채우기** replaces only `human_bones` and the draft's hierarchy fixes. The bone search shows weight and parent, dims unweighted bones, and highlights the bone you click |
+| **재질** (Materials) | Alpha override per material. After a conversion, each material shows what "자동" (automatic) chose and why |
+| **고급** (Advanced) | Raw config JSON editor (**편집 내용 적용** to apply), result file paths, and the full work log |
 
-The preview on the right loads the VRM with UniVRM. Drag to orbit and scroll to
-zoom. **자세 테스트** (pose test) applies humanoid muscle poses (knees, arms
-down, elbows, fingers, head, spine) with a strength slider. Mesh that does not
-follow a pose points to a wrong bone mapping. You can also preview expressions
-and sway the model to check springs.
+**Preview (right)**
 
-The inventory is saved beside the source as `Model.inventory.json`, and the
-report beside the VRM. The last paths are restored on start.
+- Shows the converted VRM through UniVRM.
+- Before a model is converted, it shows the inspected **skeleton**, coloured by mapping status. This lets you check the mapping without waiting for Blender.
+- Drag to orbit and scroll to zoom. **흔들림** (sway) moves the model to check its springs.
+- **자세** (pose test) poses the knees, arms down, elbows, fingers, head, or spine, with a strength slider. Mesh that does not follow a pose points to a wrong mapping.
+- **표정** (expressions) has a searchable list, and **본 목록** (bone list) shows the skinned bones.
+
+The header shows the running task with elapsed seconds. The inventory is saved
+beside the source as `Model.inventory.json`, and the report beside the VRM. The
+model folder and last paths are restored on start.
+
+Command-line options: `-mmd2vrm-library <folder>`, `-mmd2vrm-model <pmx>`,
+`-mmd2vrm-tab <0-3>`, and `-mmd2vrm-preview <vrm>`.
+
 `mmd2vrm_gui.py` is an older Tk editor; the Unity app replaces it.
 
 **Rebuild:** open `UnityTool/` in Unity 6000.6.8f1 and choose **MMD2VRM → Build
@@ -395,13 +426,15 @@ own no UI state; you can call them from worker threads.
 | File | Contents |
 |---|---|
 | `mmd2vrm.py` | CLI (argparse) |
-| `mmd2vrm_backend.py` | `convert`, `inspect_model`, Blender subprocess, config validation, warning output |
+| `mmd2vrm_backend.py` | `convert`, `inspect_model`, Blender subprocess, Blender-stage cache (`_blender_stage_key`), config validation, warning output |
 | `blender_import_export.py` | Runs inside Blender: import, hierarchy fixes, `bake_bone_morphs`, material conversion, GLB export, inventory |
-| `blender_preserve.py` | Runs inside Blender: PMX data for the VRM stage: `approximate_springs` (with `_joint_stiffness`, `_gravity_power`), `morph_sides`, `material_morph_data`, `uv_morph_data`, `missing_textures` |
-| `vrm_injector.py` | VRM stage: `build_humanoid`, `normalize_tpose`, `ground_model`, `build_look_at`, `build_first_person`, expressions (`EXPRESSION_ALIASES`, `add_automatic_expressions`, `material_morph_binds`, `uv_morph_binds`), `build_spring_bone`, alpha (`material_uv_alpha`, `classify_alpha`), `humanoid_bones_without_deformation`, `build_warnings`, `inject_vrm` |
+| `blender_preserve.py` | Runs inside Blender: PMX data for the VRM stage: `physics_graph` (with `_joint_stiffness`, `_gravity_power`), `morph_sides`, `material_morph_data`, `uv_morph_data`, `missing_textures` |
+| `vrm_injector.py` | VRM stage: `build_humanoid`, `normalize_tpose`, `ground_model`, `build_look_at`, `build_first_person`, `build_auto_springs`, expressions (`EXPRESSION_ALIASES`, `add_automatic_expressions`, `material_morph_binds`, `uv_morph_binds`), `build_spring_bone`, alpha (`material_uv_alpha`, `classify_alpha`), `humanoid_bones_without_deformation`, `build_warnings`, `inject_vrm` |
 | `config_draft.py` | `build_draft`: automatic humanoid mapping from an inventory |
 | `mmd2vrm_batch.py` | `run_batch`, `check_vrm` |
-| `UnityTool/Assets/Runtime/ConverterApp.cs` | Desktop app (IMGUI). `BoneInfo` does mapping checks, `warningTitles` holds Korean warning text, `BuildTestPoses` defines the pose tests |
+| `UnityTool/Assets/Runtime/ConverterApp.cs` | Desktop app logic (IMGUI): inspect/convert, config handling, preview loading. `BoneInfo` does mapping checks, `warningTitles` holds Korean warning text, `BuildTestPoses` defines the pose tests |
+| `UnityTool/Assets/Runtime/ConverterApp.Layout.cs` | Desktop app layout: model list, work steps, grouped mapping tab (`MappingGroups`), advanced tab, preview with skeleton drawing, environment check |
+| `UnityTool/Assets/Runtime/WindowFileDrop.cs` | Drag and drop from Explorer (Win32 `WM_DROPFILES` hook) |
 | `UnityTool/Assets/Editor/BuildConverter.cs` | Build script and the list of bundled Python files |
 | `docs/conversion-notes.md` | Why each heuristic works the way it does |
 
@@ -412,7 +445,8 @@ Where to make common changes:
 | New preset name alias | `EXPRESSION_ALIASES` in `vrm_injector.py` |
 | New bone name alias for the draft | `find(...)` calls, `side_names`, and the `fingers` table in `config_draft.py` |
 | Alpha thresholds | `ALPHA_OPAQUE_SHARE`, `ALPHA_MASK_PARTIAL_SHARE`, and `classify_alpha` |
-| Spring feel | `_joint_stiffness`, `_gravity_power`, and the `dragForce`/`hitRadius` lines in `approximate_springs` |
+| Spring feel | `_joint_stiffness`, `_gravity_power`, and the `dragForce`/`hitRadius` lines in `physics_graph`; chain assembly in `build_auto_springs` |
+| Something new that Blender must compute | Add it to the Blender stage, and make sure `_blender_stage_key` covers any config it reads; otherwise cached results go stale |
 | New PMX morph kind | Extract it in `blender_preserve.py` (add it to `representable` and `converted`), turn it into binds in `vrm_injector.py`, pass it through `extra=` in `inject_vrm` |
 | New warning | `build_warnings`, then add a Korean title to `warningTitles` in `ConverterApp.cs` and a row to the warning table above |
 | New report field | `inject_vrm`'s `report` dict, plus the report table above |
