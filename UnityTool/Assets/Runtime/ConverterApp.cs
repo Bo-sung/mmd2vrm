@@ -569,6 +569,12 @@ public sealed partial class ConverterApp : MonoBehaviour
         File.WriteAllText(temporaryFile, config.ToString(), new UTF8Encoding(false));
         var command = new List<string> { "convert", input, target, "--config", temporaryFile };
         if (!useCache) command.Add("--no-cache");
+        if (fbxChoice > 0)
+        {
+            command.Add("--fbx");
+            if (fbxChoice == 1 || fbxChoice == 3) command.Add("unity");
+            if (fbxChoice == 2 || fbxChoice == 3) command.Add("unreal");
+        }
         StartWorker(command.ToArray(), () =>
         {
             if (!File.Exists(target)) throw new IOException("변환된 VRM 파일을 찾지 못했습니다.");

@@ -1,6 +1,7 @@
 # MMD2VRM
 
-Converts MikuMikuDance models (PMX/PMD) to VRM 1.0 avatars. It works as a CLI,
+Converts MikuMikuDance models (PMX/PMD) to VRM 1.0 avatars, and optionally to FBX
+for Unity and Unreal Engine. It works as a CLI,
 a Python library, and a Windows desktop app (Unity + UniVRM) for reviewing and
 fixing a conversion.
 
@@ -13,6 +14,7 @@ JSON config, never in the code.
 - [Quick start](#quick-start)
 - [Requirements](#requirements)
 - [CLI reference](#cli-reference)
+- [FBX export (Unity, Unreal)](#fbx-export-unity-unreal)
 - [Config reference](#config-reference)
 - [Report reference](#report-reference)
 - [What the converter does](#what-the-converter-does)
@@ -117,6 +119,18 @@ overrides, T-pose, and springs, so such edits convert in about a second.
 textures in place. The report's `blender_stage` says whether the cache was
 used.
 
+### `fbx` — export a converted VRM as FBX
+
+```powershell
+mmd2vrm fbx MODEL.vrm --target unity|unreal [--output OUT.fbx]
+mmd2vrm convert MODEL.pmx OUT.vrm --config MODEL.config.json --fbx unity unreal   # both in one go
+```
+
+Writes `MODEL.<target>.fbx` and `MODEL.<target>.sidecar.json` beside the VRM. For
+`unity` it also writes `Editor/MMD2VRMFbxImporter.cs` beside them. A
+`convert --fbx` run lists the files under the report's `fbx` key. See
+[FBX export](#fbx-export-unity-unreal).
+
 ### `batch` — convert a whole folder and check every result
 
 ```powershell
@@ -147,6 +161,47 @@ cannot map the required bones (a weapon or prop, for example) is reported as
 
 Use `batch` as the regression test for converter changes (see
 [Testing changes](#testing-changes)).
+
+## FBX export (Unity, Unreal)
+
+The FBX is built from the finished VRM, so it inherits everything the VRM stage
+does: the T-pose, grounding, baked bone morphs, and material morph shapes.
+
+**What the FBX carries:** the mesh, the skin and full skeleton, every shape key
+(blend shapes in Unity, morph targets in Unreal), and the textures, embedded.
+In addition:
+
+- **Bind pose = T-pose.** The VRM T-pose is baked into the meshes and the
+  skeleton's rest pose. Shape keys are kept exactly: their displacement lengths
+  match the VRM to within 0.1%.
+- **Standard humanoid bone names**, Mixamo style without the `mixamorig:`
+  prefix: `Hips`, `Spine`, `Spine1` (chest), `Spine2` (upper chest), `Neck`,
+  `Head`, `LeftShoulder`, `LeftArm`, `LeftForeArm`, `LeftHand`, `LeftUpLeg`,
+  `LeftLeg`, `LeftFoot`, `LeftToeBase`, `LeftHandThumb1–3`, `LeftHandIndex1–3`,
+  …, `LeftHandPinky1–3`, `LeftEye`, and the `Right…` counterparts. Unity and
+  Unreal's IK Rig both recognise these names. Other bones (hair, skirt, twist
+  bones) keep their MMD names.
+
+**What FBX cannot carry** goes into `<name>.<target>.sidecar.json`, using the
+FBX's own bone, mesh, and blend-shape names: the humanoid map (VRM names and
+Unity names), expression presets with their blend-shape weights and
+material-colour/UV binds, springs and colliders, material alpha modes,
+`lookAt`, and the licence metadata.
+
+| Target | Settings | Status |
+|---|---|---|
+| `unity` | Y-up, axis conversion baked, metres | Checked in Unity 6000.6 on Sextans, WatsonAmelia, and Aemeath (987 bones): valid Humanoid avatar, correct arm/finger/eye mapping, all blend shapes, T-pose, mesh without root rotation |
+| `unreal` | Armature exported as the `root` bone, "FBX All" scaling to avoid the ×100 root-bone scale | Built from the known Blender-to-Unreal settings; **not yet imported into Unreal**. Import as a Skeletal Mesh with Import Morph Targets on, and check the scale |
+
+**Unity.** Copy the output folder (FBX, sidecar, and `Editor/`) into your
+project's `Assets`. `Editor/MMD2VRMFbxImporter.cs` reads the sidecar and sets
+the model up as a Humanoid with the converter's exact mapping. It does not
+rely on Unity's automatic mapping, which picks the MMD twist bone `腕捩` as the
+upper arm. It also turns on blend-shape import and axis-conversion baking. One
+copy of the script per project is enough.
+
+**Mixamo** is not a target yet. Uploads need a smaller, humanoid-only skeleton
+and textures under the size limit.
 
 ## Config reference
 
@@ -282,6 +337,7 @@ case. You can delete the section once the config has been reviewed.
 |---|---|
 | `warnings` | `[{ code, message, items }]`, the things to act on (table below) |
 | `blender_stage` | `cached` (the Blender stage was reused), `seconds`, `vrm_stage_seconds` |
+| `fbx` | With `convert --fbx`: one entry per target with `fbx`, `sidecar`, `unity_importer`, `bones`, `shape_keys`, `images` |
 | `humanoid_bones` | Mapped VRM bones |
 | `humanoid_bones_without_deformation` | Mapped bones whose segment moves no vertex |
 | `t_pose_adjustments_deg` | Degrees each bone was rotated to reach the T-pose |
@@ -364,7 +420,7 @@ The window has three columns: **model list | work panel | preview**.
 
 | Tab | Purpose |
 |---|---|
-| **작업** (Work) | Five numbered steps: ① source model; ② **모델 조사** (inspect; creates a draft if there is none); ③ settings (authors, mapping status, main switches, load/save/example); ④ **VRM 변환** (convert), with the output path and the **빠른 재변환** (fast re-conversion) switch; ⑤ result summary, warnings, timing, and shortcuts. Each step is marked 대기 (waiting), 진행할 차례 (next), 완료 (done), or 확인 필요 (check). **환경 설정** at the bottom checks Python, Pillow, and Blender, and opens by itself when something is missing |
+| **작업** (Work) | Five numbered steps: ① source model; ② **모델 조사** (inspect; creates a draft if there is none); ③ settings (authors, mapping status, main switches, load/save/example); ④ **VRM 변환** (convert), with the output path, the **빠른 재변환** (fast re-conversion) switch, and **FBX도 함께** (also export FBX: none / Unity / Unreal / both); ⑤ result summary, warnings, timing, FBX files, and shortcuts. Each step is marked 대기 (waiting), 진행할 차례 (next), 완료 (done), or 확인 필요 (check). **환경 설정** at the bottom checks Python, Pillow, and Blender, and opens by itself when something is missing |
 | **본 매핑** (Bone mapping) | Humanoid bones in folding groups (torso, eyes, arms, legs, fingers), each with a mapped/total count. Each row has the bone name, a status dot (green: fine; yellow: moves no vertices; red: missing or required), and **◎**, which highlights that bone in the preview. **문제 있는 칸만 보기** shows only the rows that need attention. **자동 매핑으로 다시 채우기** replaces only `human_bones` and the draft's hierarchy fixes. The bone search shows weight and parent, dims unweighted bones, and highlights the bone you click |
 | **재질** (Materials) | Alpha override per material. After a conversion, each material shows what "자동" (automatic) chose and why |
 | **고급** (Advanced) | Raw config JSON editor (**편집 내용 적용** to apply), result file paths, and the full work log |
@@ -432,6 +488,10 @@ own no UI state; you can call them from worker threads.
 | `vrm_injector.py` | VRM stage: `build_humanoid`, `normalize_tpose`, `ground_model`, `build_look_at`, `build_first_person`, `build_auto_springs`, expressions (`EXPRESSION_ALIASES`, `add_automatic_expressions`, `material_morph_binds`, `uv_morph_binds`), `build_spring_bone`, alpha (`material_uv_alpha`, `classify_alpha`), `humanoid_bones_without_deformation`, `build_warnings`, `inject_vrm` |
 | `config_draft.py` | `build_draft`: automatic humanoid mapping from an inventory |
 | `mmd2vrm_batch.py` | `run_batch`, `check_vrm` |
+| `mmd2vrm_fbx.py` | FBX export: `STANDARD_NAMES` (humanoid bone renames), `PRESETS` (per-engine exporter settings), `sidecar`, `export_fbx` |
+| `blender_fbx_export.py` | Runs inside Blender: imports the VRM, renames bones, bakes the T-pose into the bind pose (shape keys included), exports FBX |
+| `UnityTool/Assets/Editor/MMD2VRMFbxImporter.cs` | Unity `AssetPostprocessor` shipped beside Unity FBX exports; applies the sidecar's humanoid map |
+| `UnityTool/Assets/Editor/FbxImportCheck.cs` | Batch-mode check that imports an FBX as a Humanoid and reports the mapping |
 | `UnityTool/Assets/Runtime/ConverterApp.cs` | Desktop app logic (IMGUI): inspect/convert, config handling, preview loading. `BoneInfo` does mapping checks, `warningTitles` holds Korean warning text, `BuildTestPoses` defines the pose tests |
 | `UnityTool/Assets/Runtime/ConverterApp.Layout.cs` | Desktop app layout: model list, work steps, grouped mapping tab (`MappingGroups`), advanced tab, preview with skeleton drawing, environment check |
 | `UnityTool/Assets/Runtime/WindowFileDrop.cs` | Drag and drop from Explorer (Win32 `WM_DROPFILES` hook) |
@@ -474,6 +534,15 @@ Expected for a healthy build: no `failed` rows; `arm_drop_deg` 0 and
 as `skipped`. Remaining `missing_textures`, `unsupported_morphs`, and
 `partial_morphs` warnings come from the source data. Explain any new or changed
 warning before you accept a change.
+
+FBX exports can be checked in Unity from the command line. The script imports the
+file through `MMD2VRMFbxImporter` and writes the avatar's validity, the mapped
+bones, the blend-shape count, the arm angle, and the root transforms:
+
+```powershell
+& "C:\Program Files\Unity\Hub\Editor\6000.6.8f1\Editor\Unity.exe" -batchmode -quit -projectPath .\UnityTool `
+  -executeMethod FbxImportCheck.Run -fbxCheck D:\out\Model.unity.fbx -fbxCheckOut D:\out\check.json
+```
 
 These checks are structural. Before you call a visual change done, open a few
 results in the desktop app (pose test, expressions, sway) or another VRM viewer.

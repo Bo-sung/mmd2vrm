@@ -15,6 +15,7 @@ from mmd2vrm_backend import (
     ConversionError,
     ConversionOptions,
     convert,
+    export_fbx,
     inspect_model,
 )
 
@@ -27,7 +28,12 @@ def _progress(_stage: str, message: str) -> None:
 
 def _run_convert(args: argparse.Namespace) -> dict:
     return convert(ConversionOptions(args.input, args.output, args.config, args.blender,
-                                     args.mmd_tools_path, use_cache=not args.no_cache), progress=_progress)
+                                     args.mmd_tools_path, use_cache=not args.no_cache,
+                                     fbx_targets=tuple(args.fbx or ())), progress=_progress)
+
+
+def _run_fbx(args: argparse.Namespace) -> dict:
+    return export_fbx(args.input, args.target, args.blender, args.output, progress=_progress)
 
 
 def _run_inspect(args: argparse.Namespace) -> dict:
@@ -90,6 +96,8 @@ def build_parser() -> argparse.ArgumentParser:
     convert_parser.add_argument("--config", type=Path, required=True)
     convert_parser.add_argument("--no-cache", action="store_true",
                                 help="Always rerun Blender instead of reusing the cached Blender stage")
+    convert_parser.add_argument("--fbx", nargs="+", choices=("unity", "unreal"),
+                                help="Also export FBX for these engines (OUT.<target>.fbx plus a sidecar JSON)")
     convert_parser.set_defaults(handler=_run_convert)
 
     inspect_parser = subparsers.add_parser("inspect", parents=[common],
@@ -105,6 +113,13 @@ def build_parser() -> argparse.ArgumentParser:
     draft_parser.add_argument("--output", type=Path, required=True)
     draft_parser.add_argument("--source", type=Path, help="Source model path recorded in the draft")
     draft_parser.set_defaults(handler=_run_draft)
+
+    fbx_parser = subparsers.add_parser("fbx", parents=[common],
+                                       help="Export a converted VRM as FBX for Unity or Unreal Engine")
+    fbx_parser.add_argument("input", type=Path, help="VRM produced by mmd2vrm convert")
+    fbx_parser.add_argument("--target", choices=("unity", "unreal"), required=True)
+    fbx_parser.add_argument("--output", type=Path, help="FBX path (default: INPUT.<target>.fbx)")
+    fbx_parser.set_defaults(handler=_run_fbx)
 
     batch_parser = subparsers.add_parser("batch", parents=[common],
                                          help="Convert every PMX/PMD under a folder with automatic drafts and check the results")
@@ -123,6 +138,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(result, ensure_ascii=False, indent=2))
         elif args.command == "convert":
             print(f"[mmd2vrm] Report: {result['report']}")
+        elif args.command == "fbx":
+            print(f"[mmd2vrm] FBX: {result['fbx']}  (sidecar: {result['sidecar']})")
         elif args.command == "draft":
             print(f"[mmd2vrm] Config draft: {result['draft']}")
         elif args.command == "batch":
