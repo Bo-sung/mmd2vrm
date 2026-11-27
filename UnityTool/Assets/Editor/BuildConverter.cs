@@ -37,8 +37,9 @@ public static class BuildConverter
 
         var cliDirectory = Path.Combine(directory, "MMD2VRM_Data", "StreamingAssets", "CLI");
         Directory.CreateDirectory(cliDirectory);
-        foreach (string file in new[] { "mmd2vrm.py", "mmd2vrm_backend.py", "blender_import_export.py", "blender_preserve.py", "vrm_injector.py", "config_draft.py", "mmd2vrm_batch.py", "config.example.json" })
+        foreach (string file in new[] { "mmd2vrm.py", "mmd2vrm_backend.py", "blender_import_export.py", "blender_preserve.py", "vrm_injector.py", "config_draft.py", "mmd2vrm_batch.py", "mmd2vrm_fbx.py", "blender_fbx_export.py", "config.example.json" })
             File.Copy(Path.Combine("..", file), Path.Combine(cliDirectory, file), true);
+        File.Copy("Assets/Editor/MMD2VRMFbxImporter.cs", Path.Combine(cliDirectory, "MMD2VRMFbxImporter.cs"), true);
         Debug.Log($"Windows app built at {directory}");
     }
 

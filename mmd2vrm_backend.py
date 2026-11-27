@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -36,6 +37,7 @@ class ConversionOptions:
     mmd_tools_path: Path | None = None
     log_path: Path | None = None  # send Blender output here instead of the console
     use_cache: bool = True  # reuse the Blender stage when only VRM-stage settings changed
+    fbx_targets: tuple[str, ...] = ()  # also export FBX for these targets ("unity", "unreal")
 
 
 def load_config(source: dict | Path | str) -> dict:
@@ -104,13 +106,54 @@ def _blender_stage(mode: str, source: Path, target: Path, config: dict,
                 with open(log_path, "a", encoding="utf-8", errors="replace") as log:
                     result = subprocess.run(command, check=False, stdout=log, stderr=subprocess.STDOUT)
             else:
-                result = subprocess.run(command, check=False)
+                # Keep stdout clean for --json: Blender's chatter goes to stderr.
+                result = subprocess.run(command, check=False, stdout=sys.stderr, stderr=subprocess.STDOUT)
         except OSError as exc:
             raise ConversionError(f"Could not start Blender: {exc}") from exc
     if result.returncode:
         raise ConversionError(f"Blender {mode} stage failed with exit code {result.returncode}")
     if not target.is_file():
         raise ConversionError(f"Blender completed without creating {target.name}")
+
+
+def run_blender_script(script: Path, arguments: list[str], blender: Path,
+                       progress: ProgressCallback | None = None, log_path: Path | None = None,
+                       label: str = "Blender") -> None:
+    """Run a standalone Blender script (no MMD Tools needed) and raise ConversionError on failure."""
+    command = [str(blender), "--background", "--factory-startup", "--python-exit-code", "1",
+               "--python", str(script), "--", *arguments]
+    if progress:
+        progress("blender", label)
+    try:
+        if log_path:
+            with open(log_path, "a", encoding="utf-8", errors="replace") as log:
+                result = subprocess.run(command, check=False, stdout=log, stderr=subprocess.STDOUT)
+        else:
+            result = subprocess.run(command, check=False, stdout=sys.stderr, stderr=subprocess.STDOUT)
+    except OSError as exc:
+        raise ConversionError(f"Could not start Blender: {exc}") from exc
+    if result.returncode:
+        raise ConversionError(f"{label} failed with exit code {result.returncode}")
+
+
+def export_fbx(vrm_path: Path, target: str, blender_path: Path = DEFAULT_BLENDER, output: Path | None = None,
+               progress: ProgressCallback | None = None, log_path: Path | None = None) -> dict:
+    """Export a converted VRM as FBX for "unity" or "unreal", with a sidecar JSON."""
+    from mmd2vrm_fbx import export_fbx as export
+
+    vrm_path = vrm_path.expanduser().resolve()
+    blender = blender_path.expanduser().resolve()
+    if not vrm_path.is_file():
+        raise ConversionError(f"VRM file does not exist: {vrm_path}")
+    if not blender.is_file():
+        raise ConversionError(f"Blender executable not found: {blender}")
+    try:
+        return export(vrm_path, target, lambda script, args: run_blender_script(
+            script, args, blender, progress, log_path, f"Blender FBX export ({target}): {vrm_path.name}"), output)
+    except ConversionError:
+        raise
+    except Exception as exc:
+        raise ConversionError(f"FBX export failed: {exc}") from exc
 
 
 # Config that changes what Blender exports. Everything else (bone mapping, metadata,
@@ -180,6 +223,9 @@ def convert(options: ConversionOptions, progress: ProgressCallback | None = None
         raise ConversionError(f"VRM packaging failed: {exc}") from exc
     report["blender_stage"] = {"cached": cached, "seconds": blender_seconds,
                                "vrm_stage_seconds": round(time.time() - started, 1)}
+    if options.fbx_targets:
+        report["fbx"] = [export_fbx(output, target, blender, progress=progress, log_path=options.log_path)
+                         for target in options.fbx_targets]
     report_path = output.with_suffix(".report.json")
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if progress:

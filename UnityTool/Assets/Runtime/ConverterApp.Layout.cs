@@ -33,6 +33,8 @@ public sealed partial class ConverterApp
     private float workerStarted;
     private string lastProgressLine = "";
     private bool useCache = true;
+    private int fbxChoice;
+    private static readonly string[] FbxChoices = { "안 함", "Unity", "Unreal", "둘 다" };
     private string pendingPreview;
     private string highlightBone;
     private bool problemsOnly;
@@ -81,6 +83,7 @@ public sealed partial class ConverterApp
     private void InitLayout()
     {
         libraryRoot = PlayerPrefs.GetString("library-root", "");
+        fbxChoice = Mathf.Clamp(PlayerPrefs.GetInt("fbx-choice", 0), 0, 3);
         // Command-line shortcuts: -mmd2vrm-library <folder>, -mmd2vrm-model <pmx>, -mmd2vrm-tab <0-3>.
         var arguments = Environment.GetCommandLineArgs();
         string Argument(string name)
@@ -616,6 +619,18 @@ public sealed partial class ConverterApp
         PathRow("출력 VRM", ref output, "*.vrm", save: true);
         useCache = GUILayout.Toggle(useCache, "빠른 재변환 (Blender 단계 재사용)");
         GUILayout.Label("매핑·재질·표정·메타만 바꿨다면 몇 초 안에 끝납니다.", smallStyle);
+        GUILayout.BeginHorizontal();
+        GUILayout.Label("FBX도 함께", GUILayout.Width(84));
+        int nextFbx = GUILayout.Toolbar(fbxChoice, FbxChoices);
+        GUILayout.EndHorizontal();
+        if (nextFbx != fbxChoice)
+        {
+            fbxChoice = nextFbx;
+            PlayerPrefs.SetInt("fbx-choice", fbxChoice);
+            PlayerPrefs.Save();
+        }
+        if (fbxChoice > 0)
+            GUILayout.Label("VRM 옆에 이름.unity.fbx / 이름.unreal.fbx와 사이드카 JSON을 만듭니다. FBX에 없는 표정 프리셋·스프링·재질 모드는 사이드카에 담깁니다.", smallStyle);
         using (new GuiDisabled(busy || loading || picker.IsOpen || !hasSource))
         {
             string label = busy && workerConverts
@@ -636,6 +651,17 @@ public sealed partial class ConverterApp
                 GUILayout.Label(((bool?)stage["cached"] ?? false)
                     ? $"Blender 단계 캐시 사용 · VRM 단계 {(float?)stage["vrm_stage_seconds"] ?? 0:F1}초"
                     : $"Blender 단계 {(float?)stage["seconds"] ?? 0:F0}초 · VRM 단계 {(float?)stage["vrm_stage_seconds"] ?? 0:F1}초", smallStyle);
+            if (report["fbx"] is JArray fbxFiles)
+                foreach (var file in fbxFiles.OfType<JObject>())
+                {
+                    string target = (string)file["target"] == "unity" ? "Unity" : "Unreal";
+                    GUILayout.BeginHorizontal();
+                    GUILayout.Label($"{target} FBX · 본 {(int?)file["bones"] ?? 0} · 셰이프 키 {(int?)file["shape_keys"] ?? 0}", smallStyle);
+                    if (GUILayout.Button("폴더 열기", GUILayout.Width(90))) RunUi(() => OpenInWindows((string)file["fbx"], true));
+                    GUILayout.EndHorizontal();
+                    if ((string)file["target"] == "unity" && file["unity_importer"]?.Type == JTokenType.String)
+                        GUILayout.Label("출력 폴더를 Unity 프로젝트에 통째로 넣으면 Editor/MMD2VRMFbxImporter.cs가 정확한 휴머노이드 매핑을 적용합니다.", smallStyle);
+                }
             GUILayout.BeginHorizontal();
             using (new GuiDisabled(loading || !File.Exists(CleanPath(output))))
                 if (GUILayout.Button("미리보기 다시 열기")) { vrmPath = CleanPath(output); RequestPreview(vrmPath); }
