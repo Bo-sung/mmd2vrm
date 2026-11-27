@@ -58,6 +58,55 @@ who made a model, so it never fills this in.
 
 No network connection or LLM is needed to convert a model.
 
+### Dependencies
+
+What each part needs, and where it comes from. Nothing below is vendored into
+this repository.
+
+**Python (CLI, library, and the desktop app's bundled scripts)** — declared in
+`pyproject.toml`:
+
+| Package | Version | Required | Used for |
+|---|---|---|---|
+| Pillow | ≥ 10 | Recommended | Texture alpha classification (`vrm_injector.material_uv_alpha`). Missing → `alpha_skipped` warning, conversion continues |
+| setuptools | ≥ 68 | Install only | Build backend for `pip install -e .` |
+| tkinter | Python standard library | Optional | Only for the legacy `mmd2vrm_gui.py` |
+
+Everything else is the standard library (`json`, `struct`, `subprocess`,
+`hashlib`, `concurrent.futures`, …).
+
+**Blender side** — scripts run inside Blender's own Python and use only what
+Blender ships, plus MMD Tools:
+
+| Module | Source | Used by | Used for |
+|---|---|---|---|
+| `bpy`, `mathutils`, `addon_utils` | Blender 5.2 | `blender_import_export.py`, `blender_preserve.py`, `blender_fbx_export.py` | Scene, armature, mesh, and shape-key work |
+| `numpy` | Bundled with Blender | `blender_fbx_export.py` | Bulk vertex reads/writes while baking the T-pose |
+| MMD Tools (`mmd_tools`) | Blender extension, installed separately | `blender_import_export.py`, `blender_preserve.py` | PMX/PMD import, PMX re-read for physics and morphs |
+| glTF 2.0 importer/exporter (`io_scene_gltf2`) | Built into Blender | Blender stage, FBX export | Intermediate GLB export; VRM re-import for FBX |
+| FBX exporter (`io_scene_fbx`) | Built into Blender | `blender_fbx_export.py` | FBX output (only with `fbx` / `convert --fbx`) |
+
+**Desktop app (Unity project `UnityTool/`)** — from `Packages/manifest.json`,
+versions as resolved in `packages-lock.json`:
+
+| Package | Version | Used for |
+|---|---|---|
+| `com.vrmc.vrm` (UniVRM VRM10) | 0.131.4 (git tag) | Loading the converted VRM in the preview |
+| `com.vrmc.gltf` (UniGLTF) | 0.131.4 (git tag) | glTF loading under UniVRM |
+| `com.unity.nuget.newtonsoft-json` | 3.2.1 | Reading reports, inventories, and configs |
+| `com.unity.mathematics` | 1.4.0 | UniVRM dependency |
+| `com.unity.timeline` | 6.6.0 | UniVRM dependency |
+| `com.unity.test-framework` | 1.8.0 | Editor tests (not used at run time) |
+| Built-in modules: animation, imgui, imageconversion | 1.0.0 | Humanoid pose tests, the IMGUI window, texture loading |
+
+The UniVRM packages are fetched from GitHub, so the first Unity import needs
+network access. The built app needs Python, Blender, and MMD Tools on the
+machine that runs it. It ships only the Python scripts, not the programs.
+
+**FBX output in other engines** — for the generated `Editor/MMD2VRMFbxImporter.cs`,
+no extra Unity packages; it has been tested only on Unity 6000.6. Unreal needs no plug-in
+(not yet tested, see [FBX export](#fbx-export-unity-unreal)).
+
 ## CLI reference
 
 `python mmd2vrm.py <command> ...` and the installed `mmd2vrm` command are the same.
@@ -430,7 +479,7 @@ The window has three columns: **model list | work panel | preview**.
 - Shows the converted VRM through UniVRM.
 - Before a model is converted, it shows the inspected **skeleton**, coloured by mapping status. This lets you check the mapping without waiting for Blender.
 - Drag to orbit and scroll to zoom. **흔들림** (sway) moves the model to check its springs.
-- **자세** (pose test) poses the knees, arms down, elbows, fingers, head, or spine, with a strength slider. Mesh that does not follow a pose points to a wrong mapping.
+- **자세** (pose test) bends the knees, lowers the arms, bends the elbows, curls the fingers, turns and nods the head, or bends the spine forward with a twist, with a strength slider. Mesh that does not follow a pose points to a wrong mapping. The poses set Unity humanoid muscles. A muscle name reads min-max ("Front-Back", "Down-Up"), so -1 is the first word: forward, down.
 - **표정** (expressions) has a searchable list, and **본 목록** (bone list) shows the skinned bones.
 
 The header shows the running task with elapsed seconds. The inventory is saved

@@ -76,7 +76,8 @@ public sealed partial class ConverterApp : MonoBehaviour
             sides.Select(s => ($"{s} Forearm Stretch", -1f)).ToArray(),
             sides.SelectMany(s => fingers.SelectMany(f => Enumerable.Range(1, 3).Select(i => ($"{s} {f} {i} Stretched", -1f)))).ToArray(),
             new[] { ("Head Turn Left-Right", 1f), ("Neck Turn Left-Right", 1f), ("Head Nod Down-Up", -1f) },
-            new[] { ("Spine Front-Back", 1f), ("Chest Front-Back", 1f), ("UpperChest Front-Back", 1f), ("Spine Twist Left-Right", 1f) },
+            // Unity muscle names read min-max: "Front-Back" at -1 bends forward, like "Down-Up" at -1 lowers.
+            new[] { ("Spine Front-Back", -1f), ("Chest Front-Back", -1f), ("UpperChest Front-Back", -1f), ("Spine Twist Left-Right", 1f) },
         };
     }
 
