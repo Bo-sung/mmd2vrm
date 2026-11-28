@@ -310,6 +310,19 @@ The other allowed fields are `version`, `copyrightInformation`,
 `allowRedistribution`, `otherLicenseUrl`, `extensions`, and `extras`.
 Unknown fields are rejected. Copy the terms from the source model's readme.
 The converter does not infer permissions.
+### `rig.attach_to_append_followers`
+
+Default `true`. MMD leg rigs drive an unweighted IK chain (`足`, `ひざ`, `足首`)
+and let the weighted D bones (`足D`, `ひざD`, `足首D`) copy its rotation through
+PMX append (付与). Some models hang weighted bones off the IK chain itself:
+individual toe bones under `足首`, or holster and hip-cloth bones under `足`.
+VRM has no append relation and moves only the mapped D bones, so those parts
+would stay behind when a leg moves. The Blender stage moves such children onto
+the bone that copies their parent. It does this only when that bone copies the
+full rotation (influence 1, no location) and sits at the same rest position, on
+an equivalent parent chain. The report lists every move under `reparented_bones`.
+Set the key to `false` to keep the source hierarchy.
+
 
 ### `vrm.human_bones`
 
@@ -410,6 +423,7 @@ case. You can delete the section once the config has been reviewed.
 | `missing_textures` | The source folder lacks a referenced texture | Not a converter problem. Supply the file or accept the untextured material |
 | `unsupported_morphs` | Some morphs could not be converted | Usually UV morphs that move only part of a material. They are left out |
 | `partial_morphs` | Morphs converted in part | Group morphs with unconvertible parts, or material morphs with specular/edge/texture offsets VRM cannot express |
+| `reparented_bones` | Weighted bones moved from an IK-chain bone onto the D bone that copies it (`bone`, `from`, `to`); see [`rig.attach_to_append_followers`](#rigattach_to_append_followers) |
 | `material_morph_unresolved` | A material morph names a material missing from the export | Check for material name collisions |
 | `missing_presets` | No morph matched a lip-sync or blink preset | Add the binding in `vrm.expressions.preset` using a morph name from the inventory |
 
@@ -419,7 +433,7 @@ The conversion has three stages:
 
 1. **Blender stage** (`blender_import_export.py`, run by Blender)
    1. Import the model through MMD Tools.
-   2. Apply `rig.hierarchy_fixes`.
+   2. Apply `rig.hierarchy_fixes`, then move weighted children of IK-chain bones onto their append followers (`attach_to_append_followers`).
    3. Bake bone morphs into shape keys.
    4. Convert MMD materials to Principled BSDF.
    5. Export an intermediate GLB.

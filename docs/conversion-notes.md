@@ -30,6 +30,18 @@ A fix that only helps one model belongs in that model's config, not in the code.
   mesh stays put. The draft scores every candidate chain by total skin weight
   and takes the heaviest. Two of the hand-written configs had this bug before
   the weight check existed.
+- **Bones hanging off the IK chain.** Mapping the D chain is not enough when
+  weighted bones are children of the IK chain: per-toe bones under `足首`
+  (Fleurdelys), or `足首先` and holster/hip-cloth bones under `足`/`足首` (Lenna).
+  In MMD they move because the IK chain moves. In VRM only the D bones move, so
+  toes and hip parts stayed behind, by up to 78 cm at a 30° ankle bend.
+  `attach_to_append_followers` (Blender stage) reparents them onto the D bone. It
+  does so only when the PMX append data, not the bone names, show that the D
+  bone copies the full rotation of the IK bone (influence 1, no location) from
+  the same rest head, on an equivalent parent chain. In that case the two bones
+  always share a world transform, so the move changes nothing in MMD terms.
+  Children that are IK-chain bones themselves stay where they are, because their
+  own children are handled one level down.
 - **Torso.** Upper-body bones are numbered differently from rig to rig:
   `上半身→上半身2`, `上半身→上半身3→上半身2`, and `上半身→上半身2→上半身1`
   all occur. chest and upperChest are therefore the first and last bones on the

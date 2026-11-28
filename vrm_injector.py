@@ -1170,6 +1170,7 @@ def inject_vrm(input_path: Path, output_path: Path, config: dict, *, source_data
         "humanoid_bones": sorted(humanoid["humanBones"].keys()),
         "t_pose_adjustments_deg": tpose,
         "ground_shift_m": ground_shift,
+        "reparented_bones": source_data.get("reparented_bones", []),
         "humanoid_bones_without_deformation": humanoid_bones_without_deformation(gltf, binary, humanoid["humanBones"]),
         "look_at": look_at["type"] if look_at else None,
         "first_person_annotations": len(first_person["meshAnnotations"]) if first_person else 0,

@@ -358,7 +358,7 @@ def morph_sides(model):
     return sides
 
 
-def write_source_data(addon, source, output, config, armatures, baked_bone_morphs=()):
+def write_source_data(addon, source, output, config, armatures, baked_bone_morphs=(), reparented_bones=()):
     model = load_source(addon, source)
     morph_types = Counter(morph.type_index() for morph in model.morphs)
     groups = {}
@@ -409,6 +409,7 @@ def write_source_data(addon, source, output, config, armatures, baked_bone_morph
               "partial_morphs": sorted([name for name, item in material_morphs.items() if item["partial"]]
                                        + [name for name, item in uv_morphs.items() if item["partial"]]),
               "missing_textures": missing_textures(model, source),
+              "reparented_bones": list(reparented_bones),
               "morph_types": dict(morph_types), "physics": {"rigid_bodies": len(model.rigids),
                                                              "rigid_body_joints": len(model.joints)}}
     record["physics_graph"] = physics_graph(model, output, armatures, config)

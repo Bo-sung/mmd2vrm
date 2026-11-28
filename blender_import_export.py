@@ -129,6 +129,76 @@ def apply_hierarchy_fixes(config):
         bpy.ops.object.mode_set(mode="OBJECT")
 
 
+def attach_to_append_followers(tolerance=1e-4):
+    """Move deforming children of IK-chain bones onto the bones that copy them.
+
+    MMD leg rigs drive a weightless IK chain (足, ひざ, 足首) and let deforming D bones
+    (足D, ひざD, 足首D) copy its rotation through PMX "append" (付与). Bones that hang
+    off the IK chain itself, such as toe bones under 足首, move in MMD because the IK
+    chain moves. VRM keeps no append relations and animates only the mapped D bones,
+    so those children would stay behind. When a bone copies another's full rotation
+    and both sit on equivalent parent chains, they share one world transform, so the
+    children can move to the follower without changing their motion in MMD terms.
+    """
+    armatures = [obj for obj in bpy.context.scene.objects if obj.type == "ARMATURE"]
+    if len(armatures) != 1:
+        return []
+    armature = armatures[0]
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    from blender_preserve import _weighted_bone_names
+    weighted = _weighted_bone_names(armatures)
+    bones = armature.data.bones
+
+    # follower[source] = bone that copies source's rotation at full influence.
+    follower = {}
+    for pose_bone in armature.pose.bones:
+        mmd = getattr(pose_bone, "mmd_bone", None)
+        if mmd is None or not mmd.has_additional_rotation or mmd.has_additional_location:
+            continue
+        source = mmd.additional_transform_bone
+        if source in bones and source != pose_bone.name and abs(mmd.additional_transform_influence - 1.0) < 1e-6:
+            follower.setdefault(source, pose_bone.name)
+
+    def same_transform(source, target, depth=0):
+        """True if source and target move identically: same rest head and equivalent parents."""
+        a, b = bones[source], bones[target]
+        if (a.head_local - b.head_local).length > tolerance or depth > 64:
+            return False
+        pa, pb = a.parent, b.parent
+        if pa is None or pb is None:
+            return pa is pb
+        return pa == pb or (follower.get(pa.name) == pb.name and same_transform(pa.name, pb.name, depth + 1))
+
+    def deforms(bone):
+        return bone.name in weighted or any(deforms(child) for child in bone.children)
+
+    moves = []
+    for source, target in follower.items():
+        if source in weighted or not same_transform(source, target):
+            continue
+        for child in bones[source].children:
+            # Children that are IK-chain bones themselves are handled at their own level.
+            if child.name != target and child.name not in follower and deforms(child):
+                moves.append((child.name, source, target))
+    if not moves:
+        return []
+
+    bpy.ops.object.select_all(action="DESELECT")
+    armature.select_set(True)
+    bpy.context.view_layer.objects.active = armature
+    bpy.ops.object.mode_set(mode="EDIT")
+    try:
+        edit_bones = armature.data.edit_bones
+        for child, _source, target in moves:
+            edit_bones[child].use_connect = False
+            edit_bones[child].parent = edit_bones[target]
+    finally:
+        bpy.ops.object.mode_set(mode="OBJECT")
+    for child, source, target in moves:
+        print(f"[mmd2vrm] Reparented {child}: {source} -> {target} (follows {source} by append rotation)")
+    return [{"bone": child, "from": source, "to": target} for child, source, target in moves]
+
+
 def clear_startup_scene():
     # --factory-startup includes a default Cube, Camera, and Light. They must
     # not leak into the exported avatar scene or add unrelated mesh/materials.
@@ -341,8 +411,11 @@ def main():
     # MMD Tools creates display meshes for rigid bodies. Exporting those puts
     # visible collider shapes in the avatar. VRM springs use the JSON config.
     import_model(source, config, include_physics=(mode == "inspect"))
+    reparented = []
     if mode == "convert":
         apply_hierarchy_fixes(config)
+        if config.get("rig", {}).get("attach_to_append_followers", True):
+            reparented = attach_to_append_followers()
     if mode == "inspect":
         write_inventory(output, source)
         print(f"[mmd2vrm] Blender wrote inventory {output}")
@@ -352,7 +425,8 @@ def main():
         sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
         from blender_preserve import write_source_data
         armatures = [obj for obj in bpy.context.scene.objects if obj.type == "ARMATURE"]
-        write_source_data(addon, source, output, config, armatures, baked_bone_morphs=baked)
+        write_source_data(addon, source, output, config, armatures, baked_bone_morphs=baked,
+                          reparented_bones=reparented)
         print(f"[mmd2vrm] Blender exported {output}")
     else:
         raise RuntimeError(f"Unknown mode: {mode}")
