@@ -1,5 +1,7 @@
 # MMD2VRM
 
+**English** | [한국어](README.ko.md)
+
 Converts MikuMikuDance models (PMX/PMD) to VRM 1.0 avatars, and optionally to FBX
 for Unity and Unreal Engine. It works as a CLI,
 a Python library, and a Windows desktop app (Unity + UniVRM) for reviewing and
@@ -215,7 +217,7 @@ Use `batch` as the regression test for converter changes (see
 ## FBX export (Unity, Unreal)
 
 The FBX is built from the finished VRM, so it inherits everything the VRM stage
-does: the T-pose, grounding, baked bone morphs, and material morph shapes.
+does: the T-pose, grounding, the bone-hierarchy fixes, and baked bone morphs.
 
 **What the FBX carries:** the mesh, the skin and full skeleton, every shape key
 (blend shapes in Unity, morph targets in Unreal), and one material per VRM
@@ -230,7 +232,6 @@ material with its base-colour texture. In addition:
   exporter writes only Principled BSDF materials. Without this, the FBX had the
   material names but no textures. FBX has no unlit or toon shading, so the
   engine's default lit shader is used.
-
 - **Bind pose = T-pose.** The VRM T-pose is baked into the meshes and the
   skeleton's rest pose. Shape keys are kept exactly: their displacement lengths
   match the VRM to within 0.1%.
@@ -263,6 +264,31 @@ axis-conversion baking. FBX has no alpha mode, so Unity imports every material
 as opaque; the script switches the VRM's MASK materials to Cutout and BLEND
 materials to Fade, for the Built-in Standard shader and URP Lit. One copy of the
 script per project is enough.
+
+### Expressions in FBX
+
+FBX can hold only blend shapes, which move vertices. Everything else from the
+VRM expressions goes into the sidecar:
+
+| MMD morph | In the VRM | In the FBX |
+|---|---|---|
+| Vertex morph (`まばたき`, `あ`, …) | Morph target | **Blend shape** with the MMD name |
+| Bone morph | Baked into a shape key | **Blend shape** (as vertex motion, not bones) |
+| Group morph | Expression mixing several morphs | Sidecar only: which blend shapes, at what weight |
+| Material morph (colour, alpha) | `materialColorBinds` | Sidecar only: material name and target colour |
+| UV morph (whole material) | `textureTransformBinds` | Sidecar only: material name, scale, offset |
+| Flip, impulse, and others | Not converted | — |
+
+The VRM preset names (`blink`, `aa`, `happy`, …) live in the sidecar too:
+
+```json
+"blink":   { "blendShapes": [ { "mesh": "Model_mesh", "blendShape": "まばたき", "weight": 1.0 } ] },
+"時計消し": { "materialColors": [ { "material": "Metal", "type": "color", "targetValue": [1, 1, 1, 0] } ] }
+```
+
+Blend shapes work in Unity (`SkinnedMeshRenderer`) and Unreal (morph targets)
+right after import. Preset names, group morphs, and material or UV expressions
+need code that reads the sidecar. The Unity importer does not set them up yet.
 
 **Unreal.** Import the FBX with `MODEL.textures/` beside it; Unreal finds the
 textures through the relative paths. Set translucent materials by hand from the
@@ -418,7 +444,7 @@ case. You can delete the section once the config has been reviewed.
 |---|---|
 | `warnings` | `[{ code, message, items }]`, the things to act on (table below) |
 | `blender_stage` | `cached` (the Blender stage was reused), `seconds`, `vrm_stage_seconds` |
-| `fbx` | With `convert --fbx`: one entry per target with `fbx`, `sidecar`, `unity_importer`, `bones`, `shape_keys`, `images` |
+| `fbx` | With `convert --fbx`: one entry per target with `fbx`, `sidecar`, `textures` (folder), `unity_importer`, `bones`, `shape_keys`, `images` (texture files written) |
 | `humanoid_bones` | Mapped VRM bones |
 | `humanoid_bones_without_deformation` | Mapped bones whose segment moves no vertex |
 | `t_pose_adjustments_deg` | Degrees each bone was rotated to reach the T-pose |
@@ -476,9 +502,13 @@ What the VRM stage decides, and from what data:
 | Alpha mode | Per material, from the texels inside its UV triangles: ≥99% opaque (or no clear pixels) → OPAQUE; ≤3% soft pixels → MASK; otherwise BLEND. | Texture alpha |
 | lookAt / firstPerson | Bone lookAt when both eyes are mapped; `auto` first-person annotations for skinned meshes. | Mapping |
 
-Known limits: MMD IK, append (付与) transforms, SDEF, sphere and toon textures,
-partial-material UV morphs, and flip/impulse morphs are not converted. Spring
-behaviour is an approximation of MMD's rigid-body simulation.
+Known limits: MMD IK and append (付与) transforms are not converted as such.
+VRM animates the mapped D bones directly, and weighted bones that hang off the
+IK chain are moved onto the D bones (see
+[`rig.attach_to_append_followers`](#rigattach_to_append_followers)). SDEF,
+sphere and toon textures, partial-material UV morphs, and flip/impulse morphs
+are not converted. Spring behaviour is an approximation of MMD's rigid-body
+simulation.
 
 ## Windows desktop app
 
@@ -565,13 +595,13 @@ own no UI state; you can call them from worker threads.
 |---|---|
 | `mmd2vrm.py` | CLI (argparse) |
 | `mmd2vrm_backend.py` | `convert`, `inspect_model`, Blender subprocess, Blender-stage cache (`_blender_stage_key`), config validation, warning output |
-| `blender_import_export.py` | Runs inside Blender: import, hierarchy fixes, `bake_bone_morphs`, material conversion, GLB export, inventory |
+| `blender_import_export.py` | Runs inside Blender: import, hierarchy fixes, `attach_to_append_followers`, `bake_bone_morphs`, material conversion, GLB export, inventory |
 | `blender_preserve.py` | Runs inside Blender: PMX data for the VRM stage: `physics_graph` (with `_joint_stiffness`, `_gravity_power`), `morph_sides`, `material_morph_data`, `uv_morph_data`, `missing_textures` |
 | `vrm_injector.py` | VRM stage: `build_humanoid`, `normalize_tpose`, `ground_model`, `build_look_at`, `build_first_person`, `build_auto_springs`, expressions (`EXPRESSION_ALIASES`, `add_automatic_expressions`, `material_morph_binds`, `uv_morph_binds`), `build_spring_bone`, alpha (`material_uv_alpha`, `classify_alpha`), `humanoid_bones_without_deformation`, `build_warnings`, `inject_vrm` |
 | `config_draft.py` | `build_draft`: automatic humanoid mapping from an inventory |
 | `mmd2vrm_batch.py` | `run_batch`, `check_vrm` |
-| `mmd2vrm_fbx.py` | FBX export: `STANDARD_NAMES` (humanoid bone renames), `PRESETS` (per-engine exporter settings), `sidecar`, `export_fbx` |
-| `blender_fbx_export.py` | Runs inside Blender: imports the VRM, renames bones, bakes the T-pose into the bind pose (shape keys included), exports FBX |
+| `mmd2vrm_fbx.py` | FBX export: `STANDARD_NAMES` (humanoid bone renames), `PRESETS` (per-engine exporter settings), `material_specs`, `texture_folder`, `sidecar`, `export_fbx` |
+| `blender_fbx_export.py` | Runs inside Blender: imports the VRM, renames bones, bakes the T-pose into the bind pose (shape keys included), rebuilds materials as Principled BSDF (`principled_materials`), writes textures (`write_textures`), exports FBX |
 | `UnityTool/Assets/Editor/MMD2VRMFbxImporter.cs` | Unity `AssetPostprocessor` shipped beside Unity FBX exports; applies the sidecar's humanoid map and alpha modes |
 | `UnityTool/Assets/Editor/FbxImportCheck.cs` | Batch-mode check that imports an FBX (with its texture folder) as a Humanoid and reports the mapping, textured materials, and render modes |
 | `UnityTool/Assets/Runtime/ConverterApp.cs` | Desktop app logic (IMGUI): inspect/convert, config handling, preview loading. `BoneInfo` does mapping checks, `warningTitles` holds Korean warning text, `BuildTestPoses` defines the pose tests |
@@ -599,7 +629,7 @@ Rules for changes:
 - **No model-specific code.** If a fix only helps one model, it belongs in that model's config. Prefer evidence from skin weights, hierarchy, PMX links, or geometry over name matching. Use names only as candidates, then confirm them with data.
 - **Coordinates.** Model space is glTF: Y up, the model faces +Z, and the character's left is +X. `import.scale` 0.08 turns MMD units into metres.
 - **The VRM stage stays pure JSON.** It must not need Blender, and it must leave the GLB binary chunk untouched; read data through `read_accessor`.
-- Keep the report, warnings, README tables, and the app's `warningTitles` in sync.
+- Keep the report, warnings, README tables, and the app's `warningTitles` in sync. `README.ko.md` is the Korean translation of this file; update both together.
 
 ## Testing changes
 
@@ -618,8 +648,10 @@ as `skipped`. Remaining `missing_textures`, `unsupported_morphs`, and
 warning before you accept a change.
 
 FBX exports can be checked in Unity from the command line. The script imports the
-file through `MMD2VRMFbxImporter` and writes the avatar's validity, the mapped
-bones, the blend-shape count, the arm angle, and the root transforms:
+file (with its `MODEL.textures/` folder) through `MMD2VRMFbxImporter` and writes
+the avatar's validity, the mapped bones, the blend-shape count, the arm angle,
+the root transforms, the number of textured materials, and each material's
+render mode:
 
 ```powershell
 & "C:\Program Files\Unity\Hub\Editor\6000.6.8f1\Editor\Unity.exe" -batchmode -quit -projectPath .\UnityTool `
@@ -672,6 +704,8 @@ not listed; unknown `vrm.meta` fields are rejected.
 | Legs or arms rotate but the mesh stays | `humanoid_no_deform`: the IK bone is mapped instead of the weighted `D` bone |
 | Faces or hair look see-through or sort badly | Check `material_alpha` in the report and set `material_alpha_overrides` |
 | Winks close the wrong eye | Report it: the side comes from geometry, so this points to a bug in `morph_sides` |
+| Toes or hip parts stay behind when a leg moves | Check `reparented_bones` in the report. If it is empty, the bone does not meet the append conditions; check the source rig, or move it with `rig.hierarchy_fixes` |
+| An FBX imported into Unity has no textures | Put the `MODEL.textures/` folder in the same place as the FBX |
 | App shows old behaviour | Rebuild it; it runs the bundled scripts |
 
 ## Licensing of source models

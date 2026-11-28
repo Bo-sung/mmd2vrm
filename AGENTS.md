@@ -1,6 +1,6 @@
 # Agent guide
 
-Start with `README.md`. Its **For LLM agents** section covers converting a model,
+Start with `README.md` (Korean translation: `README.ko.md`). Its **For LLM agents** section covers converting a model,
 answering usage questions, and extending the converter.
 `docs/conversion-notes.md` explains why each heuristic works the way it does.
 
@@ -18,6 +18,7 @@ Rules that matter most:
   say so when you report results.
 - Keep the report fields, warning codes, README tables, and `warningTitles` in
   `UnityTool/Assets/Runtime/ConverterApp.cs` in sync.
+- `README.ko.md` translates `README.md`. Change both in the same commit.
 - The desktop app runs bundled copies of the Python files. Rebuild it after
   changing them, and add any new module to `BuildConverter.cs` and to
   `pyproject.toml`.
