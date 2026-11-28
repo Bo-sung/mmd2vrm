@@ -32,6 +32,17 @@ public static class FbxImportCheck
         string sidecar = MMD2VRMFbxImporter.SidecarPath(source);
         bool hasSidecar = File.Exists(sidecar);
         if (hasSidecar) File.Copy(sidecar, MMD2VRMFbxImporter.SidecarPath(assetPath), true);
+        // MODEL.<target>.fbx references its textures in MODEL.textures beside it.
+        string stem = Path.GetFileNameWithoutExtension(Path.GetFileNameWithoutExtension(source));
+        string textures = Path.Combine(Path.GetDirectoryName(source) ?? "", stem + ".textures");
+        if (Directory.Exists(textures))
+        {
+            string target = Path.Combine(Folder, stem + ".textures");
+            Directory.CreateDirectory(target);
+            foreach (string file in Directory.GetFiles(textures))
+                File.Copy(file, Path.Combine(target, Path.GetFileName(file)), true);
+            AssetDatabase.Refresh(ImportAssetOptions.ForceSynchronousImport);
+        }
         File.Copy(source, assetPath, true);
         AssetDatabase.Refresh(ImportAssetOptions.ForceSynchronousImport);
         try
@@ -71,7 +82,15 @@ public static class FbxImportCheck
             json.Append($"\"height\":{bounds.size.y:F3},");
             json.Append($"\"rootChildren\":\"{string.Join("; ", instance.transform.Cast<Transform>().Select(t => $"{t.name} rot {t.localEulerAngles} scale {t.localScale}"))}\",");
             var hips = animator.isHuman ? animator.GetBoneTransform(HumanBodyBones.Hips) : null;
-            json.Append($"\"hipsHeight\":{(hips != null ? hips.position.y : -1):F3}");
+            json.Append($"\"hipsHeight\":{(hips != null ? hips.position.y : -1):F3},");
+            var materials = renderers.SelectMany(r => r.sharedMaterials).Where(m => m != null).Distinct().ToArray();
+            var untextured = materials.Where(m => !m.HasProperty("_MainTex") && !m.HasProperty("_BaseMap")
+                || (m.mainTexture == null)).Select(m => m.name).ToArray();
+            json.Append($"\"materials\":{materials.Length},\"texturedMaterials\":{materials.Length - untextured.Length},");
+            json.Append($"\"untexturedMaterials\":\"{string.Join("; ", untextured)}\",");
+            json.Append($"\"shader\":\"{materials.FirstOrDefault()?.shader.name}\",");
+            // Standard shader _Mode: 0 opaque, 1 cutout, 2 fade, 3 transparent.
+            json.Append($"\"materialModes\":\"{string.Join("; ", materials.Select(m => $"{m.name}={(m.HasProperty("_Mode") ? m.GetFloat("_Mode") : -1)}/{m.renderQueue}"))}\"");
             json.Append("}");
             File.WriteAllText(output, json.ToString());
             Debug.Log("FbxImportCheck " + json);

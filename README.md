@@ -175,8 +175,9 @@ mmd2vrm fbx MODEL.vrm --target unity|unreal [--output OUT.fbx]
 mmd2vrm convert MODEL.pmx OUT.vrm --config MODEL.config.json --fbx unity unreal   # both in one go
 ```
 
-Writes `MODEL.<target>.fbx` and `MODEL.<target>.sidecar.json` beside the VRM. For
-`unity` it also writes `Editor/MMD2VRMFbxImporter.cs` beside them. A
+Writes `MODEL.<target>.fbx`, `MODEL.<target>.sidecar.json`, and the texture
+folder `MODEL.textures/` beside the VRM. The Unity and Unreal exports share the
+texture folder. For `unity` it also writes `Editor/MMD2VRMFbxImporter.cs`. A
 `convert --fbx` run lists the files under the report's `fbx` key. See
 [FBX export](#fbx-export-unity-unreal).
 
@@ -217,8 +218,18 @@ The FBX is built from the finished VRM, so it inherits everything the VRM stage
 does: the T-pose, grounding, baked bone morphs, and material morph shapes.
 
 **What the FBX carries:** the mesh, the skin and full skeleton, every shape key
-(blend shapes in Unity, morph targets in Unreal), and the textures, embedded.
-In addition:
+(blend shapes in Unity, morph targets in Unreal), and one material per VRM
+material with its base-colour texture. In addition:
+
+- **Textures are external files** in `MODEL.textures/`, referenced from the FBX
+  by relative path. Keep the folder next to the FBX. Embedding does not work for
+  Unity: it ignores textures embedded in an FBX until you press **Extract
+  Textures**, so the materials came out untextured.
+- **Materials are rebuilt as plain PBR** (Principled BSDF: base-colour texture,
+  roughness 1, metallic 0). The VRM marks MMD materials unlit, and Blender's FBX
+  exporter writes only Principled BSDF materials. Without this, the FBX had the
+  material names but no textures. FBX has no unlit or toon shading, so the
+  engine's default lit shader is used.
 
 - **Bind pose = T-pose.** The VRM T-pose is baked into the meshes and the
   skeleton's rest pose. Shape keys are kept exactly: their displacement lengths
@@ -234,20 +245,28 @@ In addition:
 **What FBX cannot carry** goes into `<name>.<target>.sidecar.json`, using the
 FBX's own bone, mesh, and blend-shape names: the humanoid map (VRM names and
 Unity names), expression presets with their blend-shape weights and
-material-colour/UV binds, springs and colliders, material alpha modes,
+material-colour/UV binds, springs and colliders, material alpha modes and
+colour factors (`materials`, and `unityMaterials` for the Unity importer),
 `lookAt`, and the licence metadata.
 
 | Target | Settings | Status |
 |---|---|---|
-| `unity` | Y-up, axis conversion baked, metres | Checked in Unity 6000.6 on Sextans, WatsonAmelia, and Aemeath (987 bones): valid Humanoid avatar, correct arm/finger/eye mapping, all blend shapes, T-pose, mesh without root rotation |
+| `unity` | Y-up, axis conversion baked, metres | Checked in Unity 6000.6 on Sextans, WatsonAmelia, and Aemeath (987 bones): valid Humanoid avatar, correct arm/finger/eye mapping, all blend shapes, T-pose, mesh without root rotation. On OuroKronii: textures on all 27 materials, and alpha modes match the VRM (MASK → Cutout, BLEND → Fade) |
 | `unreal` | Armature exported as the `root` bone, "FBX All" scaling to avoid the ×100 root-bone scale | Built from the known Blender-to-Unreal settings; **not yet imported into Unreal**. Import as a Skeletal Mesh with Import Morph Targets on, and check the scale |
 
-**Unity.** Copy the output folder (FBX, sidecar, and `Editor/`) into your
-project's `Assets`. `Editor/MMD2VRMFbxImporter.cs` reads the sidecar and sets
-the model up as a Humanoid with the converter's exact mapping. It does not
-rely on Unity's automatic mapping, which picks the MMD twist bone `腕捩` as the
-upper arm. It also turns on blend-shape import and axis-conversion baking. One
-copy of the script per project is enough.
+**Unity.** Copy the output folder (FBX, sidecar, `MODEL.textures/`, and
+`Editor/`) into your project's `Assets`. `Editor/MMD2VRMFbxImporter.cs` reads
+the sidecar and sets the model up as a Humanoid with the converter's exact
+mapping. It does not rely on Unity's automatic mapping, which picks the MMD
+twist bone `腕捩` as the upper arm. It also turns on blend-shape import and
+axis-conversion baking. FBX has no alpha mode, so Unity imports every material
+as opaque; the script switches the VRM's MASK materials to Cutout and BLEND
+materials to Fade, for the Built-in Standard shader and URP Lit. One copy of the
+script per project is enough.
+
+**Unreal.** Import the FBX with `MODEL.textures/` beside it; Unreal finds the
+textures through the relative paths. Set translucent materials by hand from the
+sidecar's `materials` (not yet automated).
 
 **Mixamo** is not a target yet. Uploads need a smaller, humanoid-only skeleton
 and textures under the size limit.
@@ -291,6 +310,19 @@ their rest positions. MMD rigs usually keep `上半身` (upper body) and `下半
 (lower body) as siblings. VRM needs `hips` to be an ancestor of `spine`, so the
 draft adds `上半身 → 下半身` when both bones share a parent.
 
+### `rig.attach_to_append_followers`
+
+Default `true`. MMD leg rigs drive an unweighted IK chain (`足`, `ひざ`, `足首`)
+and let the weighted D bones (`足D`, `ひざD`, `足首D`) copy its rotation through
+PMX append (付与). Some models hang weighted bones off the IK chain itself:
+individual toe bones under `足首`, or holster and hip-cloth bones under `足`.
+VRM has no append relation and moves only the mapped D bones, so those parts
+would stay behind when a leg moves. The Blender stage moves such children onto
+the bone that copies their parent. It does this only when that bone copies the
+full rotation (influence 1, no location) and sits at the same rest position, on
+an equivalent parent chain. The report lists every move under `reparented_bones`.
+Set the key to `false` to keep the source hierarchy.
+
 ### `vrm.meta`
 
 These are the VRM 1.0 meta fields. `name`, `authors` (a non-empty list of
@@ -310,19 +342,6 @@ The other allowed fields are `version`, `copyrightInformation`,
 `allowRedistribution`, `otherLicenseUrl`, `extensions`, and `extras`.
 Unknown fields are rejected. Copy the terms from the source model's readme.
 The converter does not infer permissions.
-### `rig.attach_to_append_followers`
-
-Default `true`. MMD leg rigs drive an unweighted IK chain (`足`, `ひざ`, `足首`)
-and let the weighted D bones (`足D`, `ひざD`, `足首D`) copy its rotation through
-PMX append (付与). Some models hang weighted bones off the IK chain itself:
-individual toe bones under `足首`, or holster and hip-cloth bones under `足`.
-VRM has no append relation and moves only the mapped D bones, so those parts
-would stay behind when a leg moves. The Blender stage moves such children onto
-the bone that copies their parent. It does this only when that bone copies the
-full rotation (influence 1, no location) and sits at the same rest position, on
-an equivalent parent chain. The report lists every move under `reparented_bones`.
-Set the key to `false` to keep the source hierarchy.
-
 
 ### `vrm.human_bones`
 
@@ -404,6 +423,7 @@ case. You can delete the section once the config has been reviewed.
 | `humanoid_bones_without_deformation` | Mapped bones whose segment moves no vertex |
 | `t_pose_adjustments_deg` | Degrees each bone was rotated to reach the T-pose |
 | `ground_shift_m` | Vertical shift applied so the soles touch Y = 0 |
+| `reparented_bones` | Weighted bones moved from an IK-chain bone onto the D bone that copies it (`bone`, `from`, `to`); see [`rig.attach_to_append_followers`](#rigattach_to_append_followers) |
 | `look_at`, `first_person_annotations` | Eye control and first-person setup |
 | `preset_expressions`, `missing_essential_presets` | Mapped presets; missing lip-sync or blink presets |
 | `expression_count`, `custom_expression_count`, `morph_target_count` | Morph counts |
@@ -423,7 +443,6 @@ case. You can delete the section once the config has been reviewed.
 | `missing_textures` | The source folder lacks a referenced texture | Not a converter problem. Supply the file or accept the untextured material |
 | `unsupported_morphs` | Some morphs could not be converted | Usually UV morphs that move only part of a material. They are left out |
 | `partial_morphs` | Morphs converted in part | Group morphs with unconvertible parts, or material morphs with specular/edge/texture offsets VRM cannot express |
-| `reparented_bones` | Weighted bones moved from an IK-chain bone onto the D bone that copies it (`bone`, `from`, `to`); see [`rig.attach_to_append_followers`](#rigattach_to_append_followers) |
 | `material_morph_unresolved` | A material morph names a material missing from the export | Check for material name collisions |
 | `missing_presets` | No morph matched a lip-sync or blink preset | Add the binding in `vrm.expressions.preset` using a morph name from the inventory |
 
@@ -553,8 +572,8 @@ own no UI state; you can call them from worker threads.
 | `mmd2vrm_batch.py` | `run_batch`, `check_vrm` |
 | `mmd2vrm_fbx.py` | FBX export: `STANDARD_NAMES` (humanoid bone renames), `PRESETS` (per-engine exporter settings), `sidecar`, `export_fbx` |
 | `blender_fbx_export.py` | Runs inside Blender: imports the VRM, renames bones, bakes the T-pose into the bind pose (shape keys included), exports FBX |
-| `UnityTool/Assets/Editor/MMD2VRMFbxImporter.cs` | Unity `AssetPostprocessor` shipped beside Unity FBX exports; applies the sidecar's humanoid map |
-| `UnityTool/Assets/Editor/FbxImportCheck.cs` | Batch-mode check that imports an FBX as a Humanoid and reports the mapping |
+| `UnityTool/Assets/Editor/MMD2VRMFbxImporter.cs` | Unity `AssetPostprocessor` shipped beside Unity FBX exports; applies the sidecar's humanoid map and alpha modes |
+| `UnityTool/Assets/Editor/FbxImportCheck.cs` | Batch-mode check that imports an FBX (with its texture folder) as a Humanoid and reports the mapping, textured materials, and render modes |
 | `UnityTool/Assets/Runtime/ConverterApp.cs` | Desktop app logic (IMGUI): inspect/convert, config handling, preview loading. `BoneInfo` does mapping checks, `warningTitles` holds Korean warning text, `BuildTestPoses` defines the pose tests |
 | `UnityTool/Assets/Runtime/ConverterApp.Layout.cs` | Desktop app layout: model list, work steps, grouped mapping tab (`MappingGroups`), advanced tab, preview with skeleton drawing, environment check |
 | `UnityTool/Assets/Runtime/WindowFileDrop.cs` | Drag and drop from Explorer (Win32 `WM_DROPFILES` hook) |

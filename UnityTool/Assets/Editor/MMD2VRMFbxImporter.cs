@@ -21,6 +21,16 @@ public sealed class MMD2VRMFbxImporter : AssetPostprocessor
     {
         public string format;
         public HumanEntry[] unityHumanoid;
+        public MaterialEntry[] unityMaterials;
+    }
+
+    [Serializable]
+    private sealed class MaterialEntry
+    {
+        public string name;
+        public string alphaMode;
+        public float alphaCutoff = 0.5f;
+        public bool doubleSided;
     }
 
     [Serializable]
@@ -33,20 +43,66 @@ public sealed class MMD2VRMFbxImporter : AssetPostprocessor
     public static string SidecarPath(string fbxPath) =>
         Path.Combine(Path.GetDirectoryName(fbxPath) ?? "", Path.GetFileNameWithoutExtension(fbxPath) + ".sidecar.json");
 
-    private void OnPreprocessModel()
+    private Sidecar ReadSidecar()
     {
-        if (!assetPath.EndsWith(".fbx", StringComparison.OrdinalIgnoreCase)) return;
+        if (!assetPath.EndsWith(".fbx", StringComparison.OrdinalIgnoreCase)) return null;
         string sidecarPath = SidecarPath(assetPath);
-        if (!File.Exists(sidecarPath)) return;
+        if (!File.Exists(sidecarPath)) return null;
         Sidecar sidecar;
         try { sidecar = JsonUtility.FromJson<Sidecar>(File.ReadAllText(sidecarPath)); }
         catch (Exception ex)
         {
             Debug.LogWarning($"MMD2VRM: could not read {sidecarPath}: {ex.Message}");
-            return;
+            return null;
         }
-        if (sidecar?.format == null || !sidecar.format.StartsWith("mmd2vrm-fbx-sidecar", StringComparison.Ordinal)
-            || sidecar.unityHumanoid == null || sidecar.unityHumanoid.Length == 0) return;
+        return sidecar?.format != null && sidecar.format.StartsWith("mmd2vrm-fbx-sidecar", StringComparison.Ordinal)
+            ? sidecar : null;
+    }
+
+    /// <summary>FBX carries no alpha mode, so Unity imports every material opaque. Apply the VRM's.</summary>
+    private void OnPostprocessModel(GameObject root)
+    {
+        var entries = ReadSidecar()?.unityMaterials;
+        if (entries == null) return;
+        foreach (var material in root.GetComponentsInChildren<Renderer>(true).SelectMany(r => r.sharedMaterials)
+                     .Where(m => m != null).Distinct())
+        {
+            var entry = entries.FirstOrDefault(m => m.name == material.name);
+            if (entry != null) ApplyAlphaMode(material, entry);
+        }
+    }
+
+    private static void ApplyAlphaMode(Material material, MaterialEntry entry)
+    {
+        bool blend = entry.alphaMode == "BLEND", mask = entry.alphaMode == "MASK";
+        if (!blend && !mask) return;
+        if (material.HasProperty("_Cutoff")) material.SetFloat("_Cutoff", entry.alphaCutoff);
+        if (material.HasProperty("_Mode"))
+        {
+            // Built-in Standard shader: 1 = Cutout, 2 = Fade.
+            material.SetFloat("_Mode", blend ? 2 : 1);
+        }
+        else if (material.HasProperty("_Surface"))
+        {
+            // URP Lit: Surface 1 = Transparent; alpha clipping for MASK.
+            material.SetFloat("_Surface", blend ? 1 : 0);
+            if (material.HasProperty("_AlphaClip")) material.SetFloat("_AlphaClip", mask ? 1 : 0);
+            if (blend) material.EnableKeyword("_SURFACE_TYPE_TRANSPARENT");
+            if (entry.doubleSided && material.HasProperty("_Cull")) material.SetFloat("_Cull", 0);
+        }
+        if (material.HasProperty("_SrcBlend")) material.SetFloat("_SrcBlend", blend ? 5 : 1);   // SrcAlpha : One
+        if (material.HasProperty("_DstBlend")) material.SetFloat("_DstBlend", blend ? 10 : 0);  // OneMinusSrcAlpha : Zero
+        if (material.HasProperty("_ZWrite")) material.SetFloat("_ZWrite", blend ? 0 : 1);
+        if (mask) material.EnableKeyword("_ALPHATEST_ON"); else material.DisableKeyword("_ALPHATEST_ON");
+        if (blend) material.EnableKeyword("_ALPHABLEND_ON"); else material.DisableKeyword("_ALPHABLEND_ON");
+        material.SetOverrideTag("RenderType", blend ? "Transparent" : "TransparentCutout");
+        material.renderQueue = blend ? 3000 : 2450;
+    }
+
+    private void OnPreprocessModel()
+    {
+        var sidecar = ReadSidecar();
+        if (sidecar?.unityHumanoid == null || sidecar.unityHumanoid.Length == 0) return;
 
         var importer = (ModelImporter)assetImporter;
         var known = HumanTrait.BoneName;

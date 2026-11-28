@@ -630,7 +630,7 @@ public sealed partial class ConverterApp
             PlayerPrefs.Save();
         }
         if (fbxChoice > 0)
-            GUILayout.Label("VRM 옆에 이름.unity.fbx / 이름.unreal.fbx와 사이드카 JSON을 만듭니다. FBX에 없는 표정 프리셋·스프링·재질 모드는 사이드카에 담깁니다.", smallStyle);
+            GUILayout.Label("VRM 옆에 이름.unity.fbx / 이름.unreal.fbx, 사이드카 JSON, 텍스처 폴더(이름.textures)를 만듭니다. FBX에 없는 표정 프리셋·스프링·재질 모드는 사이드카에 담깁니다.", smallStyle);
         using (new GuiDisabled(busy || loading || picker.IsOpen || !hasSource))
         {
             string label = busy && workerConverts
@@ -660,7 +660,7 @@ public sealed partial class ConverterApp
                     if (GUILayout.Button("폴더 열기", GUILayout.Width(90))) RunUi(() => OpenInWindows((string)file["fbx"], true));
                     GUILayout.EndHorizontal();
                     if ((string)file["target"] == "unity" && file["unity_importer"]?.Type == JTokenType.String)
-                        GUILayout.Label("출력 폴더를 Unity 프로젝트에 통째로 넣으면 Editor/MMD2VRMFbxImporter.cs가 정확한 휴머노이드 매핑을 적용합니다.", smallStyle);
+                        GUILayout.Label("출력 폴더를 텍스처 폴더까지 Unity 프로젝트에 통째로 넣으면 Editor/MMD2VRMFbxImporter.cs가 휴머노이드 매핑과 투명 재질 설정을 적용합니다.", smallStyle);
                 }
             GUILayout.BeginHorizontal();
             using (new GuiDisabled(loading || !File.Exists(CleanPath(output))))

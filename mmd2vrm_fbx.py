@@ -1,7 +1,7 @@
 """FBX export of a converted VRM for Unity and Unreal Engine.
 
-FBX carries the mesh, skin, shape keys (blend shapes / morph targets), embedded textures,
-and the skeleton. It has no place for VRM's humanoid map, expression presets, springs,
+FBX carries the mesh, skin, shape keys (blend shapes / morph targets), materials with
+base-colour textures (as files in MODEL.textures/), and the skeleton. It has no place for VRM's humanoid map, expression presets, springs,
 material alpha modes, eye control, or licence metadata. The exporter therefore:
 
 - renames humanoid bones to the Mixamo-style standard names that Unity's Humanoid
@@ -85,6 +85,23 @@ def importable_glb(gltf: dict, binary_chunks: bytes, path: Path) -> None:
                      + payload + binary_chunks)
 
 
+def material_specs(gltf: dict) -> dict[str, dict]:
+    """Per material name: base colour image name, colour factor, alpha mode, double-sidedness."""
+    textures, images = gltf.get("textures", []), gltf.get("images", [])
+    specs = {}
+    for index, material in enumerate(gltf.get("materials", [])):
+        pbr = material.get("pbrMetallicRoughness", {})
+        image = None
+        texture = pbr.get("baseColorTexture", {}).get("index")
+        if texture is not None and texture < len(textures) and textures[texture].get("source") is not None:
+            image = images[textures[texture]["source"]].get("name")
+        specs[material.get("name", f"material_{index}")] = {
+            "image": image, "factor": pbr.get("baseColorFactor", [1.0, 1.0, 1.0, 1.0]),
+            "alphaMode": material.get("alphaMode", "OPAQUE"), "doubleSided": material.get("doubleSided", False),
+        }
+    return specs
+
+
 def bone_renames(gltf: dict) -> dict[str, str]:
     nodes = gltf["nodes"]
     human = gltf["extensions"]["VRMC_vrm"]["humanoid"]["humanBones"]
@@ -127,6 +144,10 @@ def sidecar(gltf: dict, renames: dict[str, str], target: str, fbx_path: Path) ->
         # which tends to pick MMD twist bones (腕捩) as the upper arm.
         "unityHumanoid": [{"humanName": unity_human_name(bone), "boneName": bone_name(entry["node"])}
                           for bone, entry in vrm["humanoid"]["humanBones"].items()],
+        # A list rather than a map, so Unity's JsonUtility can read it (MMD2VRMFbxImporter.cs).
+        "unityMaterials": [{"name": m.get("name"), "alphaMode": m.get("alphaMode", "OPAQUE"),
+                            "alphaCutoff": m.get("alphaCutoff", 0.5), "doubleSided": m.get("doubleSided", False)}
+                           for m in materials],
         "boneRenames": renames,
         "expressions": {
             "preset": {name: expression(entry) for name, entry in expressions.get("preset", {}).items()},
@@ -142,6 +163,8 @@ def sidecar(gltf: dict, renames: dict[str, str], target: str, fbx_path: Path) ->
         "colliders": [{"bone": bone_name(c["node"]), "shape": c["shape"]} for c in colliders],
         "colliderGroups": springs.get("colliderGroups", []),
         "materials": {m.get("name"): {"alphaMode": m.get("alphaMode", "OPAQUE"), "alphaCutoff": m.get("alphaCutoff"),
+                                      "baseColorFactor": m.get("pbrMetallicRoughness", {}).get("baseColorFactor"),
+                                      "doubleSided": m.get("doubleSided", False),
                                       "unlit": "KHR_materials_unlit" in m.get("extensions", {})} for m in materials},
         "lookAt": vrm.get("lookAt"),
         "meta": vrm.get("meta"),
@@ -162,6 +185,14 @@ def fbx_paths(vrm_path: Path, target: str) -> tuple[Path, Path]:
     return Path(f"{stem}.{target}.fbx"), Path(f"{stem}.{target}.sidecar.json")
 
 
+def texture_folder(fbx_path: Path, target: str) -> Path:
+    """MODEL.textures beside MODEL.<target>.fbx; the Unity and Unreal exports share it."""
+    stem = fbx_path.stem
+    if stem.endswith(f".{target}"):
+        stem = stem[:-len(target) - 1]
+    return fbx_path.parent / f"{stem}.textures"
+
+
 def export_fbx(vrm_path: Path, target: str, run_blender, output: Path | None = None) -> dict:
     """Export one target. ``run_blender(script, args)`` runs a Blender script and raises on failure."""
     if target not in TARGETS:
@@ -173,12 +204,14 @@ def export_fbx(vrm_path: Path, target: str, run_blender, output: Path | None = N
     if output is not None:
         fbx_path, sidecar_path = output, output.with_suffix(".sidecar.json")
     renames = bone_renames(gltf)
+    textures = texture_folder(fbx_path, target)
     with tempfile.TemporaryDirectory(prefix="mmd2vrm-fbx-") as folder:
         folder = Path(folder)
         glb = folder / "model.glb"
         importable_glb(gltf, chunks, glb)
         options = folder / "options.json"
-        options.write_text(json.dumps({**PRESETS[target], "bone_renames": renames, "bake_rest_pose": True},
+        options.write_text(json.dumps({**PRESETS[target], "bone_renames": renames, "bake_rest_pose": True,
+                                       "materials": material_specs(gltf), "texture_folder": str(textures)},
                                       ensure_ascii=False), encoding="utf-8")
         result_file = folder / "result.json"
         run_blender(Path(__file__).with_name("blender_fbx_export.py"), [str(glb), str(fbx_path), str(options), str(result_file)])
@@ -195,5 +228,6 @@ def export_fbx(vrm_path: Path, target: str, run_blender, output: Path | None = N
             shutil.copyfile(source, importer)
     return {"target": target, "fbx": str(fbx_path), "sidecar": str(sidecar_path),
             "unity_importer": str(importer) if importer else None,
-            "bones": result["bones"], "shape_keys": result["shape_keys"], "images": result["images"],
+            "textures": str(textures), "bones": result["bones"], "shape_keys": result["shape_keys"],
+            "images": result["texture_files"],
             "renamed_bones": len(result["renamed"])}
